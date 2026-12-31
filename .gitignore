@@ -1,0 +1,37 @@
+# Gradle & Kotlin build caches/outputs
+.gradle/
+.kotlin/
+.cxx/
+build/
+**/build/
+captures/
+
+# Android binaries & signing keys
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.jks
+*.keystore
+*.p12
+secrets.properties
+
+# Machine-local IDE & SDK configuration
+local.properties
+.idea/
+*.iml
+*.hprof
+
+# Large offline LLM model weights (exceeds GitHub 100 MB limit; import on device via SAF)
+models/*.litertlm
+models/*.task
+models/*.bin
+models/*.gguf
+models/*.tflite
+models/*.onnx
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.log

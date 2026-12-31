@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="aegira_accessibility_description">AEGIRA reads screen control labels (without recording your screen) and shows a visible copper marker whenever it taps for a trusted emergency request.</string>
+</resources>
