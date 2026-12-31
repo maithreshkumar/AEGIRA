@@ -440,4 +440,56 @@ class PermissionPolicyTest {
             )
         )
     }
+
+    @Test
+    fun messagingCommandParserStrictlyBindsIntentAndRejectsSubstitutions() {
+        // Punctuation variations parse cleanly
+        val commaParsed = MessagingCommandParser.parse("message Dad, hi") as MessagingIntentParseResult.Valid
+        assertEquals(MessageRecipientType.NAMED_CONTACT, commaParsed.intent.recipientType)
+        assertEquals("Dad", commaParsed.intent.targetQuery)
+        assertEquals("hi", commaParsed.intent.messageBody)
+
+        val colonParsed = MessagingCommandParser.parse("message Dad: hello") as MessagingIntentParseResult.Valid
+        assertEquals("Dad", colonParsed.intent.targetQuery)
+        assertEquals("hello", colonParsed.intent.messageBody)
+
+        // Status/location queries stay NotMessaging
+        assertTrue(MessagingCommandParser.parse("turn on flashlight") is MessagingIntentParseResult.NotMessaging)
+        assertTrue(MessagingCommandParser.parse("send me your location") is MessagingIntentParseResult.NotMessaging)
+        assertTrue(MessagingCommandParser.parse("sms me your location") is MessagingIntentParseResult.NotMessaging)
+        assertTrue(MessagingCommandParser.parse("text me status") is MessagingIntentParseResult.NotMessaging)
+
+        // Missing body, ambiguous recipients, or [PIN_REDACTED] -> Invalid
+        assertTrue(MessagingCommandParser.parse("message me") is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Dad") is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message someone hi") is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message mom or dad hi") is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message me or dad hi") is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("send the message to me") is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Dad [PIN_REDACTED]") is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("send [PIN_REDACTED] to me") is MessagingIntentParseResult.Invalid)
+
+        // Case/whitespace normalization matches, similar/non-identical recipient rejects
+        val dadStep = ActionStep(
+            index = 0,
+            type = ActionType.SEND_MESSAGE,
+            label = "Msg Dad",
+            targetQuery = "  dAd  ",
+            recipientType = MessageRecipientType.NAMED_CONTACT,
+            messageBody = "  hi  "
+        )
+        assertNull(MessagingCommandParser.validatePlanAgainstCommand("message Dad hi", listOf(dadStep)))
+        assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("message Dad hi", listOf(dadStep.copy(targetQuery = "Daddy"))))
+        assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("message Dad hi", listOf(dadStep.copy(targetQuery = "Dad 2"))))
+        assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("message Dad hi", listOf(dadStep.copy(targetQuery = "Mom"))))
+        assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("message Dad hi", listOf(dadStep.copy(recipientType = MessageRecipientType.SELF_REQUESTER, targetQuery = "SELF"))))
+        assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("message Dad hi", listOf(dadStep.copy(messageBody = "hello"))))
+        assertNotNull(
+            MessagingCommandParser.validatePlanAgainstCommand(
+                "message Dad hi",
+                listOf(dadStep, ActionStep(1, ActionType.CALL_CONTACT, "Call", targetQuery = "Dad"))
+            )
+        )
+        assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("turn on flashlight", listOf(dadStep)))
+    }
 }

@@ -20,6 +20,8 @@ import org.aegira.core.model.AnchorRole
 import org.aegira.core.model.CommandEnvelope
 import org.aegira.core.model.DesiredToggleState
 import org.aegira.core.model.MessageRecipientType
+import org.aegira.core.model.MessagingCommandParser
+import org.aegira.core.model.MessagingIntentParseResult
 import org.aegira.core.model.NavOp
 import org.aegira.core.model.NavStepDecision
 import org.aegira.core.model.NormalizedBox
@@ -94,159 +96,10 @@ internal data class RawStepDto(
     val messageBody: String? = null
 )
 
-internal data class ParsedMessageIntent(
-    val recipientType: MessageRecipientType,
-    val targetQuery: String,
-    val messageBody: String
-)
-
-internal object MessagingCommandParser {
-    private val selfMessagePrefixRegex = Regex(
-        "^(?:message|msg|text|sms|reply(?:\\s+to)?|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s+(?:me|myself)(?:\\s+(?:saying|that)\\s+|\\s*[:,-]\\s*|\\s+)?(.*)$",
-        RegexOption.IGNORE_CASE
-    )
-    private val sendToMeRegex = Regex(
-        "^send\\s+(?:(?:the|a)\\s+message\\s+)?(.+?)\\s+to\\s+(?:me|myself)\\b\\s*$",
-        RegexOption.IGNORE_CASE
-    )
-    private val messageVerbPrefixRegex = Regex(
-        "^(?:message|msg|text|sms|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s*(.*)$",
-        RegexOption.IGNORE_CASE
-    )
-    private val namedMessageTailRegex = Regex(
-        "^(?:my\\s+)?([a-z0-9][a-z0-9._'-]{0,29})(?:\\s+(?:(?:saying|that)\\s+|[:,-]\\s*)?(.*))?$",
-        RegexOption.IGNORE_CASE
-    )
-    private val statusOrLocationWordRegex = Regex(
-        "^(?:your\\s+|live\\s+|current\\s+|phone\\s+|device\\s+)?(?:location|gps|status|battery(?:\\s+level)?|coordinates|where\\s+(?:are\\s+you|u\\s+at))$",
-        RegexOption.IGNORE_CASE
-    )
-    private val ambiguousPronounSet = setOf(
-        "someone", "anybody", "anyone", "everybody", "everyone", "them", "him", "her", "they",
-        "friend", "contact", "person", "people", "somebody", "requester", "self"
-    )
-    private val ambiguousConnectorPrefix = Regex("^(?:or|and)\\b", RegexOption.IGNORE_CASE)
-
-    fun isSelfRelativeMessageCommand(command: String): Boolean {
-        val trimmed = command.trim()
-        val selfMatch = selfMessagePrefixRegex.matchEntire(trimmed)
-        if (selfMatch != null) {
-            val rawBody = selfMatch.groupValues[1].trim().removePrefix(":").removePrefix("-").trim()
-            if (!statusOrLocationWordRegex.matches(rawBody)) return true
-        }
-        val toMeMatch = sendToMeRegex.matchEntire(trimmed)
-        if (toMeMatch != null && !statusOrLocationWordRegex.matches(toMeMatch.groupValues[1].trim())) {
-            return true
-        }
-        return false
-    }
-
-    /**
-     * Parses explicit messaging intents (`message me hi`, `message myself hello`, `send this to me`,
-     * `message Dad hi`, `message my mom hi`) strictly, or returns a [PlanValidationException] when
-     * recipient or message body is missing or ambiguous.
-     * Returns null only when [sanitizedCommand] is not a messaging command.
-     */
-    fun parseOrAbort(sanitizedCommand: String): Result<ParsedMessageIntent?> {
-        val trimmed = sanitizedCommand.trim()
-        if (trimmed.isEmpty()) return Result.success(null)
-
-        val selfMatch = selfMessagePrefixRegex.matchEntire(trimmed)
-        if (selfMatch != null) {
-            val rawBody = selfMatch.groupValues[1].trim()
-                .removePrefix(":")
-                .removePrefix("-")
-                .trim()
-            if (statusOrLocationWordRegex.matches(rawBody)) {
-                return Result.success(null)
-            }
-            if (rawBody.isEmpty()) {
-                return Result.failure(
-                    PlanValidationException(
-                        AegiraErrors.hallucinationAbort("Message text was missing after recipient 'me'.")
-                    )
-                )
-            }
-            return Result.success(
-                ParsedMessageIntent(
-                    recipientType = MessageRecipientType.SELF_REQUESTER,
-                    targetQuery = "SELF",
-                    messageBody = rawBody
-                )
-            )
-        }
-
-        val toMeMatch = sendToMeRegex.matchEntire(trimmed)
-        if (toMeMatch != null) {
-            val rawBody = toMeMatch.groupValues[1].trim()
-            if (statusOrLocationWordRegex.matches(rawBody)) {
-                return Result.success(null)
-            }
-            if (rawBody.isEmpty()) {
-                return Result.failure(
-                    PlanValidationException(
-                        AegiraErrors.hallucinationAbort("Message text was missing.")
-                    )
-                )
-            }
-            return Result.success(
-                ParsedMessageIntent(
-                    recipientType = MessageRecipientType.SELF_REQUESTER,
-                    targetQuery = "SELF",
-                    messageBody = rawBody
-                )
-            )
-        }
-
-        val msgMatch = messageVerbPrefixRegex.matchEntire(trimmed) ?: return Result.success(null)
-        val afterVerb = msgMatch.groupValues[1].trim()
-        if (afterVerb.isEmpty()) {
-            return Result.failure(
-                PlanValidationException(
-                    AegiraErrors.hallucinationAbort("Message recipient and content were missing.")
-                )
-            )
-        }
-        val namedMatch = namedMessageTailRegex.matchEntire(afterVerb)
-            ?: return Result.failure(
-                PlanValidationException(
-                    AegiraErrors.hallucinationAbort("Message recipient was ambiguous or unsupported.")
-                )
-            )
-        val rawRecipient = namedMatch.groupValues[1].trim()
-        val rawBody = namedMatch.groupValues.getOrNull(2)?.trim().orEmpty()
-            .removePrefix(":")
-            .removePrefix("-")
-            .trim()
-        val lowerRecipient = rawRecipient.lowercase()
-        if (lowerRecipient in ambiguousPronounSet || ambiguousConnectorPrefix.containsMatchIn(rawBody)) {
-            return Result.failure(
-                PlanValidationException(
-                    AegiraErrors.hallucinationAbort("Recipient \"$rawRecipient\" is ambiguous; refusing to guess.")
-                )
-            )
-        }
-        if (rawBody.isEmpty()) {
-            return Result.failure(
-                PlanValidationException(
-                    AegiraErrors.hallucinationAbort("Message text was missing for \"$rawRecipient\".")
-                )
-            )
-        }
-        return Result.success(
-            ParsedMessageIntent(
-                recipientType = MessageRecipientType.NAMED_CONTACT,
-                targetQuery = rawRecipient,
-                messageBody = rawBody
-            )
-        )
-    }
-}
-
 /**
  * Strict closed-vocabulary JSON validator.
  * Rejects malformed JSON, unknown actions, actions outside the contact's allowlist,
- * excessive steps, or low-confidence plans.
+ * excessive steps, low-confidence plans, and any deviation from deterministic messaging intent.
  */
 object PlanJsonParser {
     private val json = Json { ignoreUnknownKeys = false; isLenient = false }
@@ -262,6 +115,11 @@ object PlanJsonParser {
         envelope: CommandEnvelope,
         source: PlannerSource
     ): Result<ActionPlan> {
+        val messagingIntent = MessagingCommandParser.parse(envelope.sanitizedCommand)
+        if (messagingIntent is MessagingIntentParseResult.Invalid) {
+            return Result.failure(PlanValidationException(messagingIntent.error))
+        }
+
         val extracted = extractJsonObject(rawModelText)
             ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
 
@@ -347,54 +205,58 @@ object PlanJsonParser {
             val cleanBody: String?
             val normalizedTargetQuery: String?
             if (actionType == ActionType.SEND_MESSAGE) {
+                if (s.targetQuery != null && InputSanitizer.containsProhibitedRawChars(s.targetQuery)) {
+                    return Result.failure(
+                        PlanValidationException(AegiraErrors.safetyBlocked("AI proposed malformed recipient target."))
+                    )
+                }
                 val rawRec = s.recipientType?.trim()?.uppercase()
                 parsedRecipientType = when (rawRec) {
-                    null, "", "NULL" -> if (cleanQuery == null || cleanQuery.equals("SELF", true) || cleanQuery.equals("REQUESTER", true)) {
-                        MessageRecipientType.SELF_REQUESTER
-                    } else {
-                        MessageRecipientType.NAMED_CONTACT
-                    }
-                    "SELF_REQUESTER", "SELF", "REQUESTER" -> MessageRecipientType.SELF_REQUESTER
+                    "SELF_REQUESTER" -> MessageRecipientType.SELF_REQUESTER
                     "NAMED_CONTACT" -> MessageRecipientType.NAMED_CONTACT
-                    else -> return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+                    else -> return Result.failure(
+                        PlanValidationException(
+                            AegiraErrors.safetyBlocked("SEND_MESSAGE requires an explicit valid recipientType.")
+                        )
+                    )
                 }
-                cleanBody = s.messageBody?.trim()
+                val trimmedBody = s.messageBody?.trim()
                     ?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
-                    ?.let { InputSanitizer.sanitize(it, maxLength = 240) }
-                    ?.takeIf { it.isNotEmpty() }
                     ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
-                if (RedLinePolicy.findBlockedPhraseInCommand(cleanBody) != null ||
-                    cleanBody.contains("[PIN_REDACTED]", ignoreCase = true)
+                if (trimmedBody.length > 240 || InputSanitizer.containsProhibitedRawChars(trimmedBody)) {
+                    return Result.failure(
+                        PlanValidationException(AegiraErrors.safetyBlocked("AI proposed malformed message text."))
+                    )
+                }
+                if (RedLinePolicy.findBlockedPhraseInCommand(trimmedBody) != null ||
+                    trimmedBody.contains("[PIN_REDACTED]", ignoreCase = true)
                 ) {
                     return Result.failure(
                         PlanValidationException(AegiraErrors.safetyBlocked("AI proposed blocked message text."))
                     )
                 }
+                cleanBody = trimmedBody
 
-                val isCmdSelf = MessagingCommandParser.isSelfRelativeMessageCommand(envelope.sanitizedCommand)
-                if (parsedRecipientType == MessageRecipientType.SELF_REQUESTER) {
-                    if (cleanQuery != null &&
-                        !cleanQuery.equals("SELF", ignoreCase = true) &&
-                        !cleanQuery.equals("REQUESTER", ignoreCase = true)
-                    ) {
-                        return Result.failure(
+                normalizedTargetQuery = when (parsedRecipientType) {
+                    MessageRecipientType.SELF_REQUESTER -> {
+                        if (cleanQuery == null || !cleanQuery.equals("SELF", ignoreCase = true)) {
+                            return Result.failure(
+                                PlanValidationException(
+                                    AegiraErrors.safetyBlocked("SELF_REQUESTER SEND_MESSAGE must explicitly target SELF.")
+                                )
+                            )
+                        }
+                        "SELF"
+                    }
+                    MessageRecipientType.NAMED_CONTACT -> {
+                        cleanQuery?.takeIf {
+                            !it.equals("SELF", true) && !it.equals("REQUESTER", true)
+                        } ?: return Result.failure(
                             PlanValidationException(
-                                AegiraErrors.safetyBlocked("AI proposed a non-SELF target on SELF_REQUESTER message.")
+                                AegiraErrors.safetyBlocked("NAMED_CONTACT SEND_MESSAGE requires a named recipient target.")
                             )
                         )
                     }
-                    normalizedTargetQuery = "SELF"
-                } else {
-                    if (isCmdSelf) {
-                        return Result.failure(
-                            PlanValidationException(
-                                AegiraErrors.safetyBlocked("Model output cannot override authenticated requester target SELF.")
-                            )
-                        )
-                    }
-                    normalizedTargetQuery = cleanQuery
-                        ?.takeIf { !it.equals("SELF", true) && !it.equals("REQUESTER", true) }
-                        ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
                 }
             } else {
                 parsedRecipientType = null
@@ -417,14 +279,9 @@ object PlanJsonParser {
             )
         }
 
-        if (MessagingCommandParser.isSelfRelativeMessageCommand(envelope.sanitizedCommand) &&
-            steps.any { it.type == ActionType.SEARCH_CONTACT }
-        ) {
-            return Result.failure(
-                PlanValidationException(
-                    AegiraErrors.safetyBlocked("Global contact search is prohibited for SELF messaging.")
-                )
-            )
+        val intentBindingError = MessagingCommandParser.validatePlanSteps(steps, messagingIntent)
+        if (intentBindingError != null) {
+            return Result.failure(PlanValidationException(intentBindingError))
         }
 
         val policyError = PermissionPolicy.validatePlanSteps(
@@ -609,54 +466,63 @@ class DeterministicMockPlanner : LocalPlannerEngine {
         }
 
         // First check explicit sender-relative or named outbound messaging intent cleanly.
-        val msgIntent = MessagingCommandParser.parseOrAbort(envelope.sanitizedCommand).getOrElse {
-            return Result.failure(it)
-        }
-        if (msgIntent != null) {
-            if (ActionType.SEND_MESSAGE !in envelope.allowedActions) {
-                return Result.failure(
-                    PlanValidationException(
-                        AegiraErrors.safetyBlocked("Sending messages is not authorized for this contact.")
+        val msgParse = MessagingCommandParser.parse(envelope.sanitizedCommand)
+        when (msgParse) {
+            is MessagingIntentParseResult.Invalid -> {
+                return Result.failure(PlanValidationException(msgParse.error))
+            }
+            is MessagingIntentParseResult.Valid -> {
+                val msgIntent = msgParse.intent
+                if (ActionType.SEND_MESSAGE !in envelope.allowedActions) {
+                    return Result.failure(
+                        PlanValidationException(
+                            AegiraErrors.safetyBlocked("Sending messages is not authorized for this contact.")
+                        )
                     )
-                )
-            }
-            val bodyBlocked = RedLinePolicy.findBlockedPhraseInCommand(msgIntent.messageBody)
-            if (bodyBlocked != null || msgIntent.messageBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
-                return Result.failure(
-                    PlanValidationException(
-                        AegiraErrors.safetyBlocked("Message text requested blocked or redacted sensitive content.")
+                }
+                val bodyBlocked = RedLinePolicy.findBlockedPhraseInCommand(msgIntent.messageBody)
+                if (bodyBlocked != null || msgIntent.messageBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+                    return Result.failure(
+                        PlanValidationException(
+                            AegiraErrors.safetyBlocked("Message text requested blocked or redacted sensitive content.")
+                        )
                     )
+                }
+                val stepLabel = if (msgIntent.recipientType == MessageRecipientType.SELF_REQUESTER) {
+                    "Send message to requester (SELF)"
+                } else {
+                    "Send message to ${msgIntent.targetQuery}"
+                }
+                addStep(
+                    type = ActionType.SEND_MESSAGE,
+                    label = stepLabel,
+                    query = msgIntent.targetQuery,
+                    recipientType = msgIntent.recipientType,
+                    messageBody = msgIntent.messageBody
                 )
-            }
-            val stepLabel = if (msgIntent.recipientType == MessageRecipientType.SELF_REQUESTER) {
-                "Send message to requester (SELF)"
-            } else {
-                "Send message to ${msgIntent.targetQuery}"
-            }
-            addStep(
-                type = ActionType.SEND_MESSAGE,
-                label = stepLabel,
-                query = msgIntent.targetQuery,
-                recipientType = msgIntent.recipientType,
-                messageBody = msgIntent.messageBody
-            )
-            val policyErr = PermissionPolicy.validatePlanSteps(
-                steps = steps,
-                allowedActions = envelope.allowedActions,
-                isDeviceLocked = envelope.isPhoneCurrentlyLocked
-            )
-            if (policyErr != null) {
-                return Result.failure(PlanValidationException(policyErr))
-            }
-            return Result.success(
-                ActionPlan(
-                    requestId = envelope.requestId,
-                    summary = stepLabel.take(80),
+                val bindingErr = MessagingCommandParser.validatePlanSteps(steps, msgParse)
+                if (bindingErr != null) {
+                    return Result.failure(PlanValidationException(bindingErr))
+                }
+                val policyErr = PermissionPolicy.validatePlanSteps(
                     steps = steps,
-                    plannedBy = source,
-                    confidence = 0.99f
+                    allowedActions = envelope.allowedActions,
+                    isDeviceLocked = envelope.isPhoneCurrentlyLocked
                 )
-            )
+                if (policyErr != null) {
+                    return Result.failure(PlanValidationException(policyErr))
+                }
+                return Result.success(
+                    ActionPlan(
+                        requestId = envelope.requestId,
+                        summary = stepLabel.take(80),
+                        steps = steps,
+                        plannedBy = source,
+                        confidence = 0.99f
+                    )
+                )
+            }
+            MessagingIntentParseResult.NotMessaging -> Unit
         }
 
         // Intent normalization for broken English, shortcuts, typos, and emojis

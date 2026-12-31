@@ -33,6 +33,7 @@ import org.aegira.core.model.AegiraErrorCode
 import org.aegira.core.model.AegiraErrors
 import org.aegira.core.model.AnchorRole
 import org.aegira.core.model.MessageRecipientType
+import org.aegira.core.model.MessagingCommandParser
 import org.aegira.core.model.NormalizedBox
 import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.RawTriggerEvent
@@ -769,7 +770,10 @@ class AegiraRuntime(
         val preValidationErr = if (livePreAuth == null) {
             AegiraErrors.safetyBlocked("Authorization was revoked before execution started.")
         } else {
-            PermissionPolicy.validatePlanSteps(
+            MessagingCommandParser.validatePlanAgainstCommand(
+                sanitizedCommand = decision.envelope.sanitizedCommand,
+                steps = safePlan.steps
+            ) ?: PermissionPolicy.validatePlanSteps(
                 steps = safePlan.steps,
                 allowedActions = livePreAuth.authorization.allowedActions,
                 isDeviceLocked = livePreAuth.authorization.isDeviceLocked

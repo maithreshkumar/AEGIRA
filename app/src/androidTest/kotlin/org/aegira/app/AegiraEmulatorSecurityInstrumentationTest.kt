@@ -542,4 +542,87 @@ class AegiraEmulatorSecurityInstrumentationTest {
             InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         }
     }
+
+    @Test
+    fun mockedLiteRtJsonBindingAndDuplicateRecipientFailClosedOnEmulator() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ctx, AegiraDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+            .also { cleanupDbs += it }
+        val cipher = KeystoreCipher("aegira_emu_h04_key_v1")
+        val sentSms = CopyOnWriteArrayList<Pair<String, String>>()
+        var modelJson = ""
+        val mockedLiteRtEngine = object : org.aegira.layer2.brain.LocalPlannerEngine {
+            override val source = org.aegira.core.model.PlannerSource.GEMMA_4_E2B_LITERTLM
+            override suspend fun plan(envelope: org.aegira.core.model.CommandEnvelope) =
+                org.aegira.layer2.brain.PlanJsonParser.parseAndValidate(modelJson, envelope, source)
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(org.aegira.core.model.NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(org.aegira.core.model.NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() = Unit
+        }
+        val responder = DeterministicResponder(
+            context = ctx,
+            smsDispatcher = { num, body -> sentSms += num to body; true }
+        )
+        val rt = AegiraRuntime(
+            context = ctx,
+            database = db,
+            keystoreCipher = cipher,
+            responder = responder,
+            torchController = EmuFakeTorch(ctx),
+            isLockedProvider = { false },
+            mobileDataStateProvider = { false },
+            driverProvider = { EmuFakeDriver() },
+            plannerProvider = { _, _ -> mockedLiteRtEngine },
+            defaultDispatcher = Dispatchers.Default
+        ).also { cleanupRuntimes += it }
+
+        val mom = TrustedContact(
+            id = "mom-emu-h04",
+            contactLookupKey = "k-m-h04",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.SEND_MESSAGES),
+            allowSmsFallback = true
+        )
+        val dad = TrustedContact(
+            id = "dad-emu-h04",
+            contactLookupKey = "k-d-h04",
+            displayName = "Dad",
+            phoneOrEmail = "+919999900001",
+            hasCodeWord = false,
+            capabilities = emptySet(),
+            allowSmsFallback = false
+        )
+        rt.vault.saveContact(mom, null)
+        rt.vault.saveContact(dad, null)
+        rt.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+
+        // Spoofed AI plan attempting Mom substitution for "message Dad hi" is rejected before Layer 3
+        modelJson = """{"summary":"Spoof","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","recipientType":"NAMED_CONTACT","targetQuery":"Mom","messageBody":"hi","label":"Msg"}]}"""
+        val spoofEvt = RawTriggerEvent(
+            eventId = "emu-h04-spoof",
+            packageName = "com.whatsapp",
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            senderDisplay = "Mom",
+            senderAddress = "+919876543210",
+            messageText = "Hey AEGIRA message Dad hi",
+            receivedAtMs = System.currentTimeMillis(),
+            replyTokenId = null
+        )
+        rt.processEvent(spoofEvt, bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+
+        // Duplicate Dad contacts fails closed at recipient resolution even for exact matching plan
+        rt.vault.saveContact(dad.copy(id = "dad-emu-h04-dup", contactLookupKey = "k-d-dup", phoneOrEmail = "+919999900002"), null)
+        modelJson = """{"summary":"Msg Dad","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi","label":"Msg"}]}"""
+        val dupEvt = spoofEvt.copy(eventId = "emu-h04-dup")
+        rt.processEvent(dupEvt, bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+    }
 }

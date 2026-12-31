@@ -1227,4 +1227,132 @@ class AegiraRuntimePolicyAndRevocationTest {
         assertTrue(sentRemote.isEmpty())
         assertTrue(sentSms.isEmpty())
     }
+
+    @Test
+    fun mockedLiteRtJsonPlannerAndRuntimeEnforceH04RecipientAndBodyIntegrityEndToEnd() = runBlocking {
+        var nextModelJson = ""
+        val fakeLiteRtJsonPlanner = object : LocalPlannerEngine {
+            override val source = PlannerSource.GEMMA_4_E2B_LITERTLM
+            override suspend fun plan(envelope: CommandEnvelope): Result<ActionPlan> =
+                org.aegira.layer2.brain.PlanJsonParser.parseAndValidate(nextModelJson, envelope, source)
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() = Unit
+        }
+
+        val mom = TrustedContact(
+            id = "mom-h04",
+            contactLookupKey = "k-mom-h04",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.SEND_MESSAGES),
+            allowSmsFallback = true
+        )
+        val dad = TrustedContact(
+            id = "dad-h04",
+            contactLookupKey = "k-dad-h04",
+            displayName = "Dad",
+            phoneOrEmail = "+919999900001",
+            hasCodeWord = false,
+            capabilities = emptySet(),
+            allowSmsFallback = false
+        )
+
+        suspend fun newConfiguredRuntime(planner: LocalPlannerEngine = fakeLiteRtJsonPlanner): AegiraRuntime {
+            val rt = buildRuntime(customPlanner = planner)
+            rt.vault.saveContact(mom, null)
+            rt.vault.saveContact(dad, null)
+            rt.vault.saveSkillConfig(SkillConfig(flashlightEnabled = true, messagingEnabled = true))
+            return rt
+        }
+
+        val rt1 = newConfiguredRuntime()
+        // Attack 1: "message Dad hi" -> AI substitutes Mom -> blocked, zero SMS/RemoteInput
+        nextModelJson = """{"summary":"Spoof Mom","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"NAMED_CONTACT","targetQuery":"Mom","messageBody":"hi"}]}"""
+        rt1.processEvent(emitChat("h04-1", "Hey AEGIRA message Dad hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt1.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+
+        // Attack 2: "message Dad hi" -> AI substitutes SELF_REQUESTER -> blocked
+        nextModelJson = """{"summary":"Spoof SELF","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"SELF_REQUESTER","targetQuery":"SELF","messageBody":"hi"}]}"""
+        rt1.processEvent(emitChat("h04-2", "Hey AEGIRA message Dad hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt1.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+
+        // Attack 3: "message Dad hi" -> AI alters message body to "hello" -> blocked
+        nextModelJson = """{"summary":"Spoof body","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hello"}]}"""
+        rt1.processEvent(emitChat("h04-3", "Hey AEGIRA message Dad hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt1.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+
+        // Attack 4: "turn on flashlight" -> AI injects unrequested SEND_MESSAGE to Mom -> blocked, torch unchanged
+        val rt2 = newConfiguredRuntime()
+        torch.torchOn = false
+        nextModelJson = """{"summary":"Injected SMS","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"NAMED_CONTACT","targetQuery":"Mom","messageBody":"hello"}]}"""
+        rt2.processEvent(emitChat("h04-4", "Hey AEGIRA turn on flashlight"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt2.lastError.value?.code)
+        assertFalse(torch.torchOn)
+        assertTrue(sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+
+        // Attack 5: Custom LocalPlannerEngine bypassing PlanJsonParser directly -> blocked by AegiraRuntime boundary check
+        val bypassingPlanner = object : LocalPlannerEngine {
+            override val source = PlannerSource.GEMMA_4_E2B_LITERTLM
+            override suspend fun plan(envelope: CommandEnvelope) = Result.success(
+                ActionPlan(
+                    requestId = envelope.requestId,
+                    summary = "Bypass",
+                    steps = listOf(
+                        ActionStep(
+                            index = 0,
+                            type = ActionType.SEND_MESSAGE,
+                            label = "Spoofed",
+                            targetQuery = "Mom",
+                            recipientType = org.aegira.core.model.MessageRecipientType.NAMED_CONTACT,
+                            messageBody = "hi"
+                        )
+                    ),
+                    plannedBy = source,
+                    confidence = 0.99f
+                )
+            )
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() = Unit
+        }
+        val rtBypass = newConfiguredRuntime(planner = bypassingPlanner)
+        rtBypass.processEvent(emitChat("h04-bypass", "Hey AEGIRA message Dad hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rtBypass.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+
+        // Valid matching LiteRT JSON executes via authorized channels cleanly
+        val rt3 = newConfiguredRuntime()
+        nextModelJson = """{"summary":"Msg me","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"SELF_REQUESTER","targetQuery":"SELF","messageBody":"hi"}]}"""
+        rt3.processEvent(emitChat("h04-ok-me", "Hey AEGIRA message me hi"), bypassIdleCheck = true)
+        assertEquals(listOf("hi"), sentRemote)
+        assertTrue(sentSms.isEmpty())
+
+        sentRemote.clear()
+        nextModelJson = """{"summary":"Msg Dad","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi"}]}"""
+        rt3.processEvent(emitChat("h04-ok-dad", "Hey AEGIRA message Dad hi"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900001" to "hi"), sentSms)
+        assertTrue(sentRemote.isEmpty())
+
+        // Duplicate Dad contacts still fails closed at recipient resolution even with matching plan
+        val rt4 = newConfiguredRuntime()
+        rt4.vault.saveContact(dad.copy(id = "dad-h04-dup", contactLookupKey = "k-dad-dup", phoneOrEmail = "+919999900002"), null)
+        sentSms.clear()
+        nextModelJson = """{"summary":"Msg Dad","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi"}]}"""
+        rt4.processEvent(emitChat("h04-dup-dad", "Hey AEGIRA message Dad hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt4.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+    }
 }

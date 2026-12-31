@@ -137,6 +137,222 @@ enum class MessageRecipientType {
     NAMED_CONTACT
 }
 
+data class AuthorizedMessagingIntent(
+    val recipientType: MessageRecipientType,
+    val targetQuery: String,
+    val messageBody: String
+)
+
+sealed class MessagingIntentParseResult {
+    data object NotMessaging : MessagingIntentParseResult()
+    data class Valid(val intent: AuthorizedMessagingIntent) : MessagingIntentParseResult()
+    data class Invalid(val error: AegiraError) : MessagingIntentParseResult()
+}
+
+/**
+ * Authoritative deterministic messaging intent parser & plan binder shared across
+ * `:core-model`, `:layer2-brain` (`PlanJsonParser` + `DeterministicMockPlanner`), and `:app`.
+ *
+ * Security invariant: AI-generated messaging steps must strictly match the authenticated original
+ * command's recipient type, recipient target (no fuzzy matching), exact trimmed message body,
+ * and single-action boundary (no unrequested messaging or injected side effects).
+ */
+object MessagingCommandParser {
+    private val selfMessagePrefixRegex = Regex(
+        "^(?:message|msg|text|sms|reply(?:\\s+to)?|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s+(?:me|myself)(?:\\s+(?:saying|that)\\s+|\\s*[:,-]\\s*|\\s+)?(.*)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val sendToMeRegex = Regex(
+        "^send\\s+(?:(?:the|a)\\s+message\\s+)?(.+?)\\s+to\\s+(?:me|myself)\\b\\s*$",
+        RegexOption.IGNORE_CASE
+    )
+    private val messageVerbPrefixRegex = Regex(
+        "^(?:message|msg|text|sms|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s*(.*)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val namedMessageTailRegex = Regex(
+        "^(?:my\\s+)?([a-z0-9][a-z0-9._'-]{0,29})(?:(?:\\s+(?:saying|that)\\s+|\\s*[:,-]\\s*|\\s+)(.*))?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val statusOrLocationWordRegex = Regex(
+        "^(?:your\\s+|live\\s+|current\\s+|phone\\s+|device\\s+)?(?:location|gps|status|battery(?:\\s+level)?|coordinates|where\\s+(?:are\\s+you|u\\s+at))$",
+        RegexOption.IGNORE_CASE
+    )
+    private val ambiguousPronounSet = setOf(
+        "someone", "anybody", "anyone", "everybody", "everyone", "them", "him", "her", "they",
+        "friend", "contact", "person", "people", "somebody", "requester", "self"
+    )
+    private val ambiguousConnectorPrefix = Regex("^(?:or|and)\\b", RegexOption.IGNORE_CASE)
+
+    fun isSelfRelativeMessageCommand(command: String): Boolean {
+        val parsed = parse(command)
+        return parsed is MessagingIntentParseResult.Valid &&
+            parsed.intent.recipientType == MessageRecipientType.SELF_REQUESTER
+    }
+
+    fun parse(sanitizedCommand: String): MessagingIntentParseResult {
+        val trimmed = sanitizedCommand.trim()
+        if (trimmed.isEmpty()) return MessagingIntentParseResult.NotMessaging
+
+        val selfMatch = selfMessagePrefixRegex.matchEntire(trimmed)
+        if (selfMatch != null) {
+            val rawBody = selfMatch.groupValues[1].trim()
+                .removePrefix(":")
+                .removePrefix("-")
+                .trim()
+            if (ambiguousConnectorPrefix.containsMatchIn(rawBody)) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.hallucinationAbort("Recipient after 'me' is ambiguous; refusing to guess.")
+                )
+            }
+            if (statusOrLocationWordRegex.matches(rawBody)) {
+                return MessagingIntentParseResult.NotMessaging
+            }
+            if (rawBody.isEmpty()) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.hallucinationAbort("Message text was missing after recipient 'me'.")
+                )
+            }
+            if (rawBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
+                )
+            }
+            return MessagingIntentParseResult.Valid(
+                AuthorizedMessagingIntent(
+                    recipientType = MessageRecipientType.SELF_REQUESTER,
+                    targetQuery = "SELF",
+                    messageBody = rawBody
+                )
+            )
+        }
+
+        val toMeMatch = sendToMeRegex.matchEntire(trimmed)
+        if (toMeMatch != null) {
+            val rawBody = toMeMatch.groupValues[1].trim()
+            if (statusOrLocationWordRegex.matches(rawBody)) {
+                return MessagingIntentParseResult.NotMessaging
+            }
+            if (rawBody.isEmpty() || rawBody.matches(Regex("^(?:(?:a|the)\\s+)?message$", RegexOption.IGNORE_CASE))) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.hallucinationAbort("Message text was missing.")
+                )
+            }
+            if (rawBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
+                )
+            }
+            return MessagingIntentParseResult.Valid(
+                AuthorizedMessagingIntent(
+                    recipientType = MessageRecipientType.SELF_REQUESTER,
+                    targetQuery = "SELF",
+                    messageBody = rawBody
+                )
+            )
+        }
+
+        val msgMatch = messageVerbPrefixRegex.matchEntire(trimmed) ?: return MessagingIntentParseResult.NotMessaging
+        val afterVerb = msgMatch.groupValues[1].trim()
+        if (afterVerb.isEmpty()) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.hallucinationAbort("Message recipient and content were missing.")
+            )
+        }
+        val namedMatch = namedMessageTailRegex.matchEntire(afterVerb)
+            ?: return MessagingIntentParseResult.Invalid(
+                AegiraErrors.hallucinationAbort("Message recipient was ambiguous or unsupported.")
+            )
+        val rawRecipient = namedMatch.groupValues[1].trim()
+        val rawBody = namedMatch.groupValues.getOrNull(2)?.trim().orEmpty()
+            .removePrefix(":")
+            .removePrefix("-")
+            .trim()
+        val lowerRecipient = rawRecipient.lowercase()
+        if (lowerRecipient in ambiguousPronounSet || ambiguousConnectorPrefix.containsMatchIn(rawBody)) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.hallucinationAbort("Recipient \"$rawRecipient\" is ambiguous; refusing to guess.")
+            )
+        }
+        if (rawBody.isEmpty()) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.hallucinationAbort("Message text was missing for \"$rawRecipient\".")
+            )
+        }
+        if (rawBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
+            )
+        }
+        return MessagingIntentParseResult.Valid(
+            AuthorizedMessagingIntent(
+                recipientType = MessageRecipientType.NAMED_CONTACT,
+                targetQuery = rawRecipient,
+                messageBody = rawBody
+            )
+        )
+    }
+
+    fun validatePlanAgainstCommand(
+        sanitizedCommand: String,
+        steps: List<ActionStep>
+    ): AegiraError? = validatePlanSteps(steps, parse(sanitizedCommand))
+
+    fun validatePlanSteps(
+        steps: List<ActionStep>,
+        parseResult: MessagingIntentParseResult
+    ): AegiraError? {
+        return when (parseResult) {
+            is MessagingIntentParseResult.Invalid -> parseResult.error
+            MessagingIntentParseResult.NotMessaging -> {
+                if (steps.any { it.type == ActionType.SEND_MESSAGE }) {
+                    AegiraErrors.safetyBlocked("AI proposed SEND_MESSAGE for a command without messaging intent.")
+                } else {
+                    null
+                }
+            }
+            is MessagingIntentParseResult.Valid -> {
+                val expected = parseResult.intent
+                if (steps.size != 1) {
+                    return AegiraErrors.safetyBlocked("Messaging commands may execute only the single authorized SEND_MESSAGE step.")
+                }
+                val step = steps.single()
+                if (step.type != ActionType.SEND_MESSAGE) {
+                    return AegiraErrors.safetyBlocked("AI substituted ${step.type.name} instead of the requested SEND_MESSAGE action.")
+                }
+                if (step.recipientType != expected.recipientType) {
+                    return AegiraErrors.safetyBlocked("AI changed message recipient type from ${expected.recipientType} to ${step.recipientType}.")
+                }
+                val actualTarget = step.targetQuery?.trim().orEmpty()
+                when (expected.recipientType) {
+                    MessageRecipientType.SELF_REQUESTER -> {
+                        if (!actualTarget.equals("SELF", ignoreCase = true)) {
+                            return AegiraErrors.safetyBlocked("SELF_REQUESTER message target must remain SELF.")
+                        }
+                    }
+                    MessageRecipientType.NAMED_CONTACT -> {
+                        if (actualTarget.isEmpty() || !actualTarget.equals(expected.targetQuery.trim(), ignoreCase = true)) {
+                            return AegiraErrors.safetyBlocked("AI substituted message recipient \"$actualTarget\" for \"${expected.targetQuery}\".")
+                        }
+                    }
+                }
+                val actualBody = step.messageBody?.trim().orEmpty()
+                val expectedBody = expected.messageBody.trim()
+                if (actualBody.isEmpty()) {
+                    return AegiraErrors.safetyBlocked("SEND_MESSAGE requires a non-empty messageBody.")
+                }
+                if (actualBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+                    return AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
+                }
+                if (actualBody != expectedBody) {
+                    return AegiraErrors.safetyBlocked("AI altered the requested message body.")
+                }
+                null
+            }
+        }
+    }
+}
+
 /**
  * Granular per-contact authorization capabilities.
  * Every capability defaults to DENIED for newly created or migrated contacts.

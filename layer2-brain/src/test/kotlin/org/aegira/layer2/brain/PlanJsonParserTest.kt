@@ -376,4 +376,127 @@ class PlanJsonParserTest {
         val spoofedSearchJson = """{"summary":"Search","confidence":0.95,"steps":[{"index":0,"type":"SEARCH_CONTACT","label":"Search","targetQuery":"Mom"},{"index":1,"type":"SEND_MESSAGE","label":"Msg","recipientType":"SELF_REQUESTER","targetQuery":"SELF","messageBody":"hi"}]}"""
         assertTrue(PlanJsonParser.parseAndValidate(spoofedSearchJson, selfCmdEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
     }
+
+    @Test
+    fun litertPlanJsonParserBindsMessagingIntentAgainstAllSpoofingAndSubstitutionAttacks() {
+        val fullMsgEnv = sampleEnvelope().copy(
+            allowedActions = setOf(
+                ActionType.SEND_MESSAGE,
+                ActionType.TOGGLE_FLASHLIGHT,
+                ActionType.CALL_CONTACT,
+                ActionType.SEARCH_CONTACT,
+                ActionType.OPEN_APP,
+                ActionType.GET_STATUS_SNAPSHOT,
+                ActionType.ABORT
+            ),
+            isPhoneCurrentlyLocked = false
+        )
+
+        fun msgJson(
+            recipientType: String? = "NAMED_CONTACT",
+            targetQuery: String? = "Dad",
+            messageBody: String? = "hi"
+        ): String {
+            val rt = recipientType?.let { "\"recipientType\":\"$it\"," }.orEmpty()
+            val tq = targetQuery?.let { "\"targetQuery\":\"$it\"," }.orEmpty()
+            val mb = messageBody?.let { "\"messageBody\":\"$it\"," }.orEmpty()
+            return """{"summary":"Msg","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE",$rt$tq$mb"label":"Send msg"}]}"""
+        }
+
+        // 1. Message me hi + SELF, body hi -> Accept
+        val meEnv = fullMsgEnv.copy(sanitizedCommand = "message me hi")
+        val meOk = PlanJsonParser.parseAndValidate(
+            msgJson("SELF_REQUESTER", "SELF", "hi"),
+            meEnv,
+            PlannerSource.GEMMA_4_E2B_LITERTLM
+        )
+        assertTrue(meOk.isSuccess)
+        assertEquals("hi", meOk.getOrThrow().steps.single().messageBody)
+
+        // 2. Message me hi + Mom -> Reject
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Mom", "hi"), meEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 3. Message Dad hi + Dad, body hi -> Accept
+        val dadEnv = fullMsgEnv.copy(sanitizedCommand = "message Dad hi")
+        val dadOk = PlanJsonParser.parseAndValidate(
+            msgJson("NAMED_CONTACT", "Dad", "hi"),
+            dadEnv,
+            PlannerSource.GEMMA_4_E2B_LITERTLM
+        )
+        assertTrue(dadOk.isSuccess)
+
+        // 4. Case and whitespace normalization -> Accept ("  Message   Dad  ,  hi  " + "  dAd  ", "  hi  ")
+        val normEnv = fullMsgEnv.copy(sanitizedCommand = "  Message   Dad  ,  hi  ")
+        val normOk = PlanJsonParser.parseAndValidate(
+            msgJson("NAMED_CONTACT", "  dAd  ", "  hi  "),
+            normEnv,
+            PlannerSource.GEMMA_4_E2B_LITERTLM
+        )
+        assertTrue(normOk.isSuccess)
+        assertEquals("hi", normOk.getOrThrow().steps.single().messageBody)
+
+        // 5. Message Dad hi + Mom / SELF / similar non-identical names -> Reject
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Mom", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("SELF_REQUESTER", "SELF", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Daddy", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad 2", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Da", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 6. Message body substitution / empty / missing / [PIN_REDACTED] -> Reject
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", "hello"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", "hi click http://bad"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", ""), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", "   "), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", null), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("SELF_REQUESTER", "SELF", "bye"), meEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", "[PIN_REDACTED]"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 7. Missing recipient fields or swapped recipientType/targetQuery -> Reject
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson(null, "Dad", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", null, "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson(null, null, "hi"), meEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("SELF_REQUESTER", "Dad", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "SELF", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 8. Non-messaging command generating SEND_MESSAGE -> Reject
+        val torchEnv = fullMsgEnv.copy(sanitizedCommand = "turn on flashlight")
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Mom", "hello"), torchEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 9. Messaging command generating unrelated action instead of SEND_MESSAGE -> Reject
+        val swappedTorchJson = """{"summary":"Torch","confidence":0.95,"steps":[{"index":0,"type":"TOGGLE_FLASHLIGHT","label":"Torch","desiredState":"ON"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(swappedTorchJson, dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 10. Messaging + extra CALL / OPEN_APP / SEARCH_CONTACT / multiple SEND_MESSAGE / mixed SELF+NAMED -> Reject
+        val msgPlusCall = """{"summary":"Call","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi","label":"Msg"},{"index":1,"type":"CALL_CONTACT","targetQuery":"Dad","label":"Call"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(msgPlusCall, dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val twoMsgs = """{"summary":"Two","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi","label":"M1"},{"index":1,"type":"SEND_MESSAGE","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi","label":"M2"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(twoMsgs, dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val mixedSelfAndNamed = """{"summary":"Mix","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","recipientType":"SELF_REQUESTER","targetQuery":"SELF","messageBody":"hi","label":"M1"},{"index":1,"type":"SEND_MESSAGE","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi","label":"M2"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(mixedSelfAndNamed, dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val selfPlusSearch = """{"summary":"Search","confidence":0.95,"steps":[{"index":0,"type":"SEARCH_CONTACT","targetQuery":"Mom","label":"Search"},{"index":1,"type":"SEND_MESSAGE","recipientType":"SELF_REQUESTER","targetQuery":"SELF","messageBody":"hi","label":"Msg"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(selfPlusSearch, meEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 11. Ambiguous/missing-body original command -> Reject any AI guessed plan
+        val ambigEnv1 = fullMsgEnv.copy(sanitizedCommand = "message someone hi")
+        val ambigEnv2 = fullMsgEnv.copy(sanitizedCommand = "message mom or dad hi")
+        val ambigEnv3 = fullMsgEnv.copy(sanitizedCommand = "message me or dad hi")
+        val emptyBodyEnv = fullMsgEnv.copy(sanitizedCommand = "message Dad")
+        val emptyToMeEnv = fullMsgEnv.copy(sanitizedCommand = "send the message to me")
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Mom", "hi"), ambigEnv1, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Mom", "hi"), ambigEnv2, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("SELF_REQUESTER", "SELF", "hi"), ambigEnv3, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", "hi"), emptyBodyEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("SELF_REQUESTER", "SELF", "the message"), emptyToMeEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 11b. Invisible format char inside AI targetQuery or messageBody -> Reject
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad\u200B", "hi"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(msgJson("NAMED_CONTACT", "Dad", "hi\u200B"), dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 12. Malformed JSON -> Reject
+        assertTrue(PlanJsonParser.parseAndValidate("""{"summary":"broken"""", dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate("not json at all", dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+    }
 }
