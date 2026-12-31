@@ -184,10 +184,25 @@ class GroundedActionExecutor(
         emergencyCodeWordVerified: Boolean = false,
         expectedCodeWordHash: String? = null,
         expectedPolicyRevision: Long? = null,
+        expectedStopEpoch: Long? = null,
         liveAuthorizer: (suspend (Boolean) -> EffectiveAuthorization?)? = null,
         navStepDecider: (suspend (goal: String, pkg: String, compactScreen: String, stepIdx: Int) -> Result<NavStepDecision>)? = null
     ): ExecutionResult {
-        AegiraAccessibilityBridge.clearEmergencyStop()
+        val stopEpochMismatch = expectedStopEpoch != null && AegiraAccessibilityBridge.currentStopEpoch() != expectedStopEpoch
+        if (AegiraAccessibilityBridge.isStopOrRevoked() || stopEpochMismatch || !currentCoroutineContext().isActive) {
+            val err = if (AegiraAccessibilityBridge.emergencyStopRequested.get() || stopEpochMismatch) {
+                AegiraErrors.userEmergencyStop()
+            } else {
+                AegiraErrors.safetyBlocked("Authorization was revoked or task was cancelled.")
+            }
+            val outcome = if (err.code == AegiraErrorCode.SAFETY_POLICY_BLOCKED) {
+                ActivityOutcome.BLOCKED_SAFETY
+            } else {
+                ActivityOutcome.STOPPED_ERROR
+            }
+            logOutcome(sourceType, contactLabel, plan, 0, outcome, err)
+            return ExecutionResult.Stopped(0, plan.steps.size, err, null)
+        }
         val startedLocked: Boolean = isLockedProvider()
 
         val initialValidationError = PermissionPolicy.validatePlanSteps(
@@ -227,9 +242,10 @@ class GroundedActionExecutor(
         var revokedOrCancelled = false
 
         suspend fun checkStepLiveAuth(stepToCheck: ActionStep, expectedAction: ActionType = stepToCheck.type): AegiraError? {
-            if (AegiraAccessibilityBridge.isStopOrRevoked() || !currentCoroutineContext().isActive) {
+            val stopAdvanced = expectedStopEpoch != null && AegiraAccessibilityBridge.currentStopEpoch() != expectedStopEpoch
+            if (AegiraAccessibilityBridge.isStopOrRevoked() || stopAdvanced || !currentCoroutineContext().isActive) {
                 revokedOrCancelled = true
-                return if (AegiraAccessibilityBridge.emergencyStopRequested.get()) {
+                return if (AegiraAccessibilityBridge.emergencyStopRequested.get() || stopAdvanced) {
                     AegiraErrors.userEmergencyStop()
                 } else {
                     AegiraErrors.safetyBlocked("Authorization was revoked or task was cancelled.")

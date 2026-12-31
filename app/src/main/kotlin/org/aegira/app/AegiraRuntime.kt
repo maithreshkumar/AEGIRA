@@ -62,7 +62,6 @@ import org.aegira.layer3.executor.GroundedActionExecutor
 import org.aegira.layer3.executor.TorchController
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
 
 class AegiraApplication : Application() {
     lateinit var runtime: AegiraRuntime
@@ -87,7 +86,10 @@ class AegiraRuntime(
     private val mobileDataStateProvider: (() -> Boolean?)? = null,
     private val driverProvider: (() -> AccessibilityActionDriver?)? = null,
     private val plannerProvider: ((SkillConfig, ImportedModelMeta?) -> LocalPlannerEngine?)? = null,
-    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val onBeforePreLaunchAuthHook: (suspend () -> Unit)? = null,
+    private val onBeforeTaskRegistrationHook: (suspend () -> Unit)? = null,
+    private val onTaskRegisteredHook: (suspend () -> Unit)? = null
 ) {
     private data class ActiveTaskState(
         val id: String = UUID.randomUUID().toString(),
@@ -132,7 +134,6 @@ class AegiraRuntime(
 
     private val taskLock = Any()
     private val taskLifecycleMutex = Mutex()
-    private val emergencyStopEpoch = AtomicLong(0L)
 
     @Volatile
     private var started = false
@@ -191,7 +192,7 @@ class AegiraRuntime(
         TriggerEventBus.invalidateReplyHandle(task.replyTokenId)
         val planner = task.planner
         task.planner = null
-        runCatching { planner?.wipeAndUnload() }
+        appScope.launch { runCatching { planner?.wipeAndUnload() } }
         // Safe cancelAndJoin outside taskLock with bounded timeout so native close can never deadlock revocation.
         withTimeoutOrNull(1_500L) {
             task.job.cancelAndJoin()
@@ -222,7 +223,9 @@ class AegiraRuntime(
     }
 
     fun forceCancelActiveTask() {
-        emergencyStopEpoch.incrementAndGet()
+        // Atomically set stop flag & advance bridge stopEpoch BEFORE checking activeTask, preventing
+        // any concurrent startup from clearing this stop request.
+        AegiraAccessibilityBridge.requestEmergencyStop(invokeCallback = false)
         val current: ActiveTaskState? = synchronized(taskLock) {
             val existing = activeTask
             if (existing != null) {
@@ -233,7 +236,7 @@ class AegiraRuntime(
         }
         val planner = current?.planner
         current?.planner = null
-        runCatching { planner?.wipeAndUnload() }
+        appScope.launch { runCatching { planner?.wipeAndUnload() } }
         TriggerEventBus.invalidateReplyHandle(current?.replyTokenId)
         current?.job?.cancel()
         _activeBanner.value = null
@@ -261,7 +264,8 @@ class AegiraRuntime(
         started = true
         listenerJob = appScope.launch {
             TriggerEventBus.incomingEvents().collect { event ->
-                launchTrackedEvent(event, bypassIdleCheck = false)
+                val collectedEpoch = AegiraAccessibilityBridge.currentStopEpoch()
+                launchTrackedEvent(event, bypassIdleCheck = false, initialStopEpoch = collectedEpoch)
             }
         }
     }
@@ -374,12 +378,20 @@ class AegiraRuntime(
         }
     }
 
-    fun launchTrackedEvent(event: RawTriggerEvent, bypassIdleCheck: Boolean): Job =
+    fun launchTrackedEvent(
+        event: RawTriggerEvent,
+        bypassIdleCheck: Boolean,
+        initialStopEpoch: Long = AegiraAccessibilityBridge.currentStopEpoch()
+    ): Job =
         appScope.launch {
-            processEvent(event, bypassIdleCheck = bypassIdleCheck)
+            processEvent(event, bypassIdleCheck = bypassIdleCheck, initialStopEpoch = initialStopEpoch)
         }
 
-    internal suspend fun processEvent(event: RawTriggerEvent, bypassIdleCheck: Boolean) {
+    internal suspend fun processEvent(
+        event: RawTriggerEvent,
+        bypassIdleCheck: Boolean,
+        initialStopEpoch: Long = AegiraAccessibilityBridge.currentStopEpoch()
+    ) {
         android.util.Log.i("AEGIRA_TRACE", "processEvent source=${event.sourceType} bypassIdle=$bypassIdleCheck")
         val lockedNow = isLockedProvider()
         when (val decision = gate.evaluate(event, bypassIdleCheck = bypassIdleCheck, isLockedOverride = lockedNow)) {
@@ -422,7 +434,7 @@ class AegiraRuntime(
             }
 
             is GateDecision.Passed -> {
-                val entryStopEpoch = emergencyStopEpoch.get()
+                val entryStopEpoch = initialStopEpoch
                 val launchedState: ActiveTaskState? = taskLifecycleMutex.withLock {
                     val previousTask: ActiveTaskState? = synchronized(taskLock) {
                         val existing = activeTask ?: lastTrackedTask
@@ -438,18 +450,30 @@ class AegiraRuntime(
                     }
                     if (previousTask != null) {
                         TriggerEventBus.invalidateReplyHandle(previousTask.replyTokenId)
-                        runCatching { previousTask.planner?.wipeAndUnload() }
+                        val oldPlanner = previousTask.planner
+                        previousTask.planner = null
+                        if (oldPlanner != null) {
+                            appScope.launch { runCatching { oldPlanner.wipeAndUnload() } }
+                        }
                         withTimeoutOrNull(1_000L) {
                             previousTask.job.cancelAndJoin()
                         } ?: previousTask.job.cancel()
                     }
 
-                    if (emergencyStopEpoch.get() != entryStopEpoch) {
+                    if (AegiraAccessibilityBridge.currentStopEpoch() != entryStopEpoch) {
                         TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                        _activeBanner.value = null
+                        if (_lastError.value?.code != AegiraErrorCode.USER_EMERGENCY_STOP) {
+                            _lastError.value = AegiraErrors.userEmergencyStop()
+                        }
                         return@withLock null
                     }
 
-                    // Authoritative check after queuing/drain: never launch execution if policyRevision drifted.
+                    onBeforePreLaunchAuthHook?.invoke()
+
+                    val preAuthRevocationEpoch = AegiraAccessibilityBridge.currentRevocationEpoch()
+
+                    // Authoritative check after queuing/drain: never launch execution if policyRevision or stopEpoch drifted.
                     val preLaunchAuth = vault.resolveLiveAuthorization(
                         contactId = decision.contact.id,
                         isDeviceLocked = isLockedProvider(),
@@ -480,11 +504,13 @@ class AegiraRuntime(
                         return@withLock null
                     }
 
+                    onBeforeTaskRegistrationHook?.invoke()
+
                     val taskRef = arrayOfNulls<ActiveTaskState>(1)
                     val job = appScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                         val state = taskRef[0]!!
                         try {
-                            executePassedDecision(event, decision, state)
+                            executePassedDecision(event, decision, state, entryStopEpoch)
                         } catch (ce: CancellationException) {
                             TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
                             runCatching { state.planner?.wipeAndUnload() }
@@ -535,17 +561,47 @@ class AegiraRuntime(
                         policyRevision = decision.policyRevision
                     )
                     taskRef[0] = newState
-                    if (emergencyStopEpoch.get() != entryStopEpoch) {
+
+                    // Atomic check-revision-epoch-clear-and-register under taskLock + bridge.stateLock (strictly acyclic).
+                    val registered = synchronized(taskLock) {
+                        if (vault.policyRevision.value != decision.policyRevision) {
+                            false
+                        } else if (!AegiraAccessibilityBridge.clearPriorStopIfEpochMatches(
+                                expectedStopEpoch = entryStopEpoch,
+                                expectedRevocationEpoch = preAuthRevocationEpoch
+                            )
+                        ) {
+                            false
+                        } else {
+                            activeTask = newState
+                            lastTrackedTask = newState
+                            true
+                        }
+                    }
+                    if (!registered) {
                         TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
                         job.cancel()
+                        _activeBanner.value = null
+                        if (AegiraAccessibilityBridge.emergencyStopRequested.get() ||
+                            AegiraAccessibilityBridge.currentStopEpoch() != entryStopEpoch
+                        ) {
+                            if (_lastError.value?.code != AegiraErrorCode.USER_EMERGENCY_STOP) {
+                                _lastError.value = AegiraErrors.userEmergencyStop()
+                            }
+                        } else {
+                            AegiraAccessibilityBridge.requestRevocationStop()
+                            _lastError.value = AegiraErrors.safetyBlocked("Authorization changed before task started.")
+                        }
                         return@withLock null
                     }
-                    AegiraAccessibilityBridge.clearEmergencyStop()
-                    synchronized(taskLock) {
-                        activeTask = newState
-                        lastTrackedTask = newState
+                    if (!job.start()) {
+                        synchronized(taskLock) {
+                            if (activeTask?.id == newState.id) activeTask = null
+                            if (lastTrackedTask?.id == newState.id) lastTrackedTask = null
+                        }
+                        TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                        return@withLock null
                     }
-                    job.start()
                     newState
                 }
                 launchedState?.job?.join()
@@ -556,13 +612,17 @@ class AegiraRuntime(
     private suspend fun executePassedDecision(
         event: RawTriggerEvent,
         decision: GateDecision.Passed,
-        taskState: ActiveTaskState
+        taskState: ActiveTaskState,
+        entryStopEpoch: Long
     ) {
+        onTaskRegisteredHook?.invoke()
+
         fun isTaskInvalidated(): Boolean =
             taskState.revokedByPolicy ||
                 taskState.emergencyStopped ||
                 taskState.superseded ||
                 AegiraAccessibilityBridge.isStopOrRevoked() ||
+                AegiraAccessibilityBridge.currentStopEpoch() != entryStopEpoch ||
                 vault.policyRevision.value != decision.policyRevision
 
         if (isTaskInvalidated()) {
@@ -725,6 +785,7 @@ class AegiraRuntime(
                 emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
                 expectedCodeWordHash = decision.codeWordHashSnapshot,
                 expectedPolicyRevision = decision.policyRevision,
+                expectedStopEpoch = entryStopEpoch,
                 navStepDecider = if (needsWarmNav) {
                     { goal, pkg, screen, idx -> planner.decideNextNavStep(goal, pkg, screen, idx) }
                 } else null

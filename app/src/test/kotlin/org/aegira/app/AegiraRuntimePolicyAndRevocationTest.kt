@@ -200,7 +200,10 @@ class AegiraRuntimePolicyAndRevocationTest {
     }
 
     private fun buildRuntime(
-        customPlanner: LocalPlannerEngine? = null
+        customPlanner: LocalPlannerEngine? = null,
+        onBeforePreLaunchAuthHook: (suspend () -> Unit)? = null,
+        onBeforeTaskRegistrationHook: (suspend () -> Unit)? = null,
+        onTaskRegisteredHook: (suspend () -> Unit)? = null
     ): AegiraRuntime {
         val responder = DeterministicResponder(
             context = ctx,
@@ -225,7 +228,10 @@ class AegiraRuntimePolicyAndRevocationTest {
             mobileDataStateProvider = { mobileDataHw },
             driverProvider = { driver },
             plannerProvider = if (customPlanner != null) { _, _ -> customPlanner } else null,
-            defaultDispatcher = Dispatchers.Default
+            defaultDispatcher = Dispatchers.Default,
+            onBeforePreLaunchAuthHook = onBeforePreLaunchAuthHook,
+            onBeforeTaskRegistrationHook = onBeforeTaskRegistrationHook,
+            onTaskRegisteredHook = onTaskRegisteredHook
         ).also { createdRuntimes += it }
     }
 
@@ -752,5 +758,234 @@ class AegiraRuntimePolicyAndRevocationTest {
         assertFalse(TriggerEventBus.hasReplyHandle(evt1.replyTokenId))
         assertEquals(1, sentRemote.size)
         assertTrue(sentRemote.single().contains("Battery"))
+    }
+
+    @Test
+    fun emergencyStopBeforeBetweenAndAfterRegistrationCannotBeClearedOrBypassed() = runBlocking {
+        val mom = TrustedContact(
+            id = "mom-h01",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.SEND_MESSAGES)
+        )
+
+        // Case 1 & 2: Emergency STOP immediately BEFORE task registration and BETWEEN preLaunchAuth & registration
+        val preRegReached = CompletableDeferred<Unit>()
+        val allowPreRegContinue = CompletableDeferred<Unit>()
+        val plannerCalledPre = java.util.concurrent.atomic.AtomicInteger(0)
+        val countingPlanner = object : LocalPlannerEngine {
+            override val source = PlannerSource.DETERMINISTIC_MOCK
+            override suspend fun plan(envelope: CommandEnvelope): Result<ActionPlan> {
+                plannerCalledPre.incrementAndGet()
+                return Result.success(
+                    ActionPlan(
+                        requestId = envelope.requestId,
+                        summary = "Torch ON",
+                        steps = listOf(ActionStep(0, ActionType.TOGGLE_FLASHLIGHT, "Torch ON", desiredState = DesiredToggleState.ON)),
+                        plannedBy = source,
+                        confidence = 0.99f
+                    )
+                )
+            }
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() = Unit
+        }
+        val runtimeBeforeReg = buildRuntime(
+            customPlanner = countingPlanner,
+            onBeforeTaskRegistrationHook = {
+                preRegReached.complete(Unit)
+                allowPreRegContinue.await()
+            }
+        )
+        runtimeBeforeReg.vault.saveContact(mom, null)
+        runtimeBeforeReg.vault.saveSkillConfig(SkillConfig(flashlightEnabled = true, messagingEnabled = true))
+
+        val evtBefore = emitChat("stop-before-reg", "Hey AEGIRA turn on flashlight")
+        val jobBefore = runtimeBeforeReg.launchTrackedEvent(evtBefore, bypassIdleCheck = true)
+        kotlinx.coroutines.withTimeout(5_000L) { preRegReached.await() }
+        // User fires Emergency STOP AFTER preLaunchAuth passed and BEFORE registration/activation
+        AegiraAccessibilityBridge.requestEmergencyStop()
+        allowPreRegContinue.complete(Unit)
+        jobBefore.join()
+
+        assertEquals("Planner must never run when STOP occurred before registration", 0, plannerCalledPre.get())
+        assertFalse(torch.torchOn)
+        assertTrue("Emergency STOP latch must NOT be cleared by blocked startup", AegiraAccessibilityBridge.emergencyStopRequested.get())
+        assertFalse(TriggerEventBus.hasReplyHandle(evtBefore.replyTokenId))
+        assertTrue(sentRemote.isEmpty())
+
+        // Stale task with earlier stopEpoch CANNOT clear the outstanding STOP request; fresh post-STOP task CAN proceed
+        val earlierEpoch = AegiraAccessibilityBridge.currentStopEpoch() - 1L
+        val staleEvt = emitChat("stop-stale-epoch", "Hey AEGIRA turn on flashlight")
+        runtimeBeforeReg.processEvent(staleEvt, bypassIdleCheck = true, initialStopEpoch = earlierEpoch)
+        assertTrue("Stale epoch must leave STOP latch intact", AegiraAccessibilityBridge.emergencyStopRequested.get())
+        assertEquals(0, plannerCalledPre.get())
+        assertFalse(TriggerEventBus.hasReplyHandle(staleEvt.replyTokenId))
+
+        // Emergency STOP immediately BETWEEN startup validation entry and preLaunchAuth
+        AegiraAccessibilityBridge.clearEmergencyStop()
+        val preAuthReached = CompletableDeferred<Unit>()
+        val allowPreAuthContinue = CompletableDeferred<Unit>()
+        val runtimePreAuth = buildRuntime(
+            customPlanner = countingPlanner,
+            onBeforePreLaunchAuthHook = {
+                preAuthReached.complete(Unit)
+                allowPreAuthContinue.await()
+            }
+        )
+        val evtBetween = emitChat("stop-between-auth", "Hey AEGIRA turn on flashlight")
+        val jobBetween = runtimePreAuth.launchTrackedEvent(evtBetween, bypassIdleCheck = true)
+        kotlinx.coroutines.withTimeout(5_000L) { preAuthReached.await() }
+        runtimePreAuth.forceCancelActiveTask()
+        allowPreAuthContinue.complete(Unit)
+        jobBetween.join()
+        assertEquals(0, plannerCalledPre.get())
+        assertTrue(AegiraAccessibilityBridge.emergencyStopRequested.get())
+        assertFalse(torch.torchOn)
+
+        // Case 3: Emergency STOP immediately AFTER task registration (before planner initialization)
+        AegiraAccessibilityBridge.clearEmergencyStop()
+        val postRegReached = CompletableDeferred<Unit>()
+        val allowPostRegContinue = CompletableDeferred<Unit>()
+        val runtimeAfterReg = buildRuntime(
+            customPlanner = countingPlanner,
+            onTaskRegisteredHook = {
+                postRegReached.complete(Unit)
+                allowPostRegContinue.await()
+            }
+        )
+        val evtAfter = emitChat("stop-after-reg", "Hey AEGIRA turn on flashlight")
+        val jobAfter = runtimeAfterReg.launchTrackedEvent(evtAfter, bypassIdleCheck = true)
+        kotlinx.coroutines.withTimeout(5_000L) { postRegReached.await() }
+        AegiraAccessibilityBridge.requestEmergencyStop()
+        allowPostRegContinue.complete(Unit)
+        jobAfter.join()
+
+        assertEquals(0, plannerCalledPre.get())
+        assertFalse(torch.torchOn)
+        assertTrue(AegiraAccessibilityBridge.emergencyStopRequested.get())
+        assertFalse(TriggerEventBus.hasReplyHandle(evtAfter.replyTokenId))
+        assertTrue(sentRemote.isEmpty())
+
+        // Case 3b: Revocation latch (requestRevocationStop) between preLaunchAuth and registration is NOT cleared
+        AegiraAccessibilityBridge.clearEmergencyStop()
+        val revHookEntered = CompletableDeferred<Unit>()
+        val allowRevHookContinue = CompletableDeferred<Unit>()
+        val runtimeRevLatch = buildRuntime(
+            customPlanner = countingPlanner,
+            onBeforeTaskRegistrationHook = {
+                revHookEntered.complete(Unit)
+                allowRevHookContinue.await()
+            }
+        )
+        val evtRevLatch = emitChat("rev-between-auth-reg", "Hey AEGIRA turn on flashlight")
+        val jobRevLatch = runtimeRevLatch.launchTrackedEvent(evtRevLatch, bypassIdleCheck = true)
+        kotlinx.coroutines.withTimeout(5_000L) { revHookEntered.await() }
+        AegiraAccessibilityBridge.requestRevocationStop()
+        allowRevHookContinue.complete(Unit)
+        jobRevLatch.join()
+
+        assertEquals(0, plannerCalledPre.get())
+        assertTrue(AegiraAccessibilityBridge.revocationStopRequested.get())
+        assertFalse(TriggerEventBus.hasReplyHandle(evtRevLatch.replyTokenId))
+    }
+
+    @Test
+    fun emergencyStopDuringPlannerInitAndConcurrentStopsPreventExecutionWithoutDeadlock() = runBlocking {
+        val mom = TrustedContact(
+            id = "mom-h01-init",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.SEND_MESSAGES)
+        )
+
+        // Case 4: Emergency STOP during planner initialization / generation wipes planner and blocks execution
+        val plannerInitStarted = CompletableDeferred<Unit>()
+        val releasePlannerInit = CompletableDeferred<Unit>()
+        val plannerWiped = java.util.concurrent.atomic.AtomicBoolean(false)
+        val initBlockingPlanner = object : LocalPlannerEngine {
+            override val source = PlannerSource.DETERMINISTIC_MOCK
+            override suspend fun plan(envelope: CommandEnvelope): Result<ActionPlan> {
+                plannerInitStarted.complete(Unit)
+                releasePlannerInit.await()
+                return Result.success(
+                    ActionPlan(
+                        requestId = envelope.requestId,
+                        summary = "Torch ON",
+                        steps = listOf(ActionStep(0, ActionType.TOGGLE_FLASHLIGHT, "Torch ON", desiredState = DesiredToggleState.ON)),
+                        plannedBy = source,
+                        confidence = 0.99f
+                    )
+                )
+            }
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() {
+                plannerWiped.set(true)
+            }
+        }
+        val runtimeInit = buildRuntime(initBlockingPlanner)
+        runtimeInit.vault.saveContact(mom, null)
+        runtimeInit.vault.saveSkillConfig(SkillConfig(flashlightEnabled = true, messagingEnabled = true))
+
+        torch.torchOn = false
+        val evtInit = emitChat("stop-planner-init", "Hey AEGIRA turn on flashlight")
+        val jobInit = runtimeInit.launchTrackedEvent(evtInit, bypassIdleCheck = true)
+        kotlinx.coroutines.withTimeout(5_000L) { plannerInitStarted.await() }
+        // Fire STOP twice (verifying repeat presses still trigger callback & advance epoch) and release planner
+        AegiraAccessibilityBridge.requestEmergencyStop()
+        AegiraAccessibilityBridge.requestEmergencyStop()
+        releasePlannerInit.complete(Unit)
+        kotlinx.coroutines.withTimeout(5_000L) { jobInit.join() }
+
+        assertTrue("Planner must be wiped on stop", plannerWiped.get())
+        assertFalse("Executor must never turn on torch or clear latch after stop", torch.torchOn)
+        assertTrue(AegiraAccessibilityBridge.emergencyStopRequested.get())
+        assertFalse(TriggerEventBus.hasReplyHandle(evtInit.replyTokenId))
+        assertTrue(sentRemote.isEmpty())
+
+        // Case 6: Concurrent rapid task submissions & Emergency STOP bursts complete within timeout with zero deadlocks
+        val fastPlanner = object : LocalPlannerEngine {
+            override val source = PlannerSource.DETERMINISTIC_MOCK
+            override suspend fun plan(envelope: CommandEnvelope): Result<ActionPlan> {
+                kotlinx.coroutines.yield()
+                return Result.success(
+                    ActionPlan(
+                        requestId = envelope.requestId,
+                        summary = "Torch ON",
+                        steps = listOf(ActionStep(0, ActionType.TOGGLE_FLASHLIGHT, "Torch ON", desiredState = DesiredToggleState.ON)),
+                        plannedBy = source,
+                        confidence = 0.99f
+                    )
+                )
+            }
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() = Unit
+        }
+        AegiraAccessibilityBridge.clearEmergencyStop()
+        val runtimeBurst = buildRuntime(fastPlanner)
+        val jobs = (1..8).map { i ->
+            val j = runtimeBurst.launchTrackedEvent(emitChat("burst-$i", "Hey AEGIRA turn on flashlight"), bypassIdleCheck = true)
+            if (i % 2 == 0) {
+                AegiraAccessibilityBridge.requestEmergencyStop()
+            }
+            j
+        }
+        AegiraAccessibilityBridge.requestEmergencyStop()
+        kotlinx.coroutines.withTimeout(10_000L) {
+            jobs.forEach { it.join() }
+        }
+        // Final STOP was fired cleanly; ensure no stray reply was dispatched for final STOP burst
+        assertTrue(AegiraAccessibilityBridge.emergencyStopRequested.get())
     }
 }

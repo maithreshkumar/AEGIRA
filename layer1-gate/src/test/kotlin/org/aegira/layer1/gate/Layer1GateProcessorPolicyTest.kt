@@ -412,4 +412,74 @@ class Layer1GateProcessorPolicyTest {
         val ri = android.app.RemoteInput.Builder("reply_key").setLabel("Reply").build()
         return Notification.Action.Builder(null, "Reply", pi).addRemoteInput(ri).build()
     }
+
+    @Test
+    fun strictWakePhraseRejectsLegacyConfiguredAliasesGreetingsAndQuotedInputs() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val mom = TrustedContact(
+            id = "c-wake",
+            contactLookupKey = "k-wake",
+            displayName = "Mother",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT)
+        )
+        vault.saveContact(mom, plainCodeWord = null)
+        // Simulate a legacy stored SkillConfigEntity containing alternate aliases in JSON
+        db.skillConfig().upsert(
+            org.aegira.core.security.SkillConfigEntity(
+                id = 1,
+                configJson = """{"flashlightEnabled":true,"wakeAliases":["ajira","ajeera","jarvis"]}"""
+            )
+        )
+
+        val validCases = listOf(
+            "Hey AEGIRA turn on flashlight",
+            "  hey   aegira, turn on flashlight",
+            "HEY AEGIRA: turn on flashlight"
+        )
+        validCases.forEachIndexed { idx, msg ->
+            val evt = smsEvent(msg, id = "valid-wake-$idx")
+            val res = processor.evaluate(evt, bypassIdleCheck = true, isLockedOverride = false)
+            assertTrue("Expected Passed for '$msg'", res is GateDecision.Passed)
+        }
+
+        val rejectedCases = listOf(
+            "AEGIRA turn on flashlight",
+            "Hi AEGIRA turn on flashlight",
+            "Hello AEGIRA turn on flashlight",
+            "Okay AEGIRA turn on flashlight",
+            "Ok AEGIRA turn on flashlight",
+            "Ajira turn on flashlight",
+            "Ajeera turn on flashlight",
+            "Hey Ajira turn on flashlight",
+            "Hey Jarvis turn on flashlight",
+            "Jarvis turn on flashlight",
+            "Please say Hey AEGIRA turn on flashlight",
+            "👋 Hey AEGIRA turn on flashlight",
+            ", Hey AEGIRA turn on flashlight",
+            "> Hey AEGIRA turn on flashlight",
+            "\"Hey AEGIRA turn on flashlight\"",
+            "Fwd: Hey AEGIRA turn on flashlight",
+            "On Mon, Alice wrote: Hey AEGIRA turn on flashlight"
+        )
+        val dummy = dummyReplyAction(ctx)
+        rejectedCases.forEachIndexed { idx, msg ->
+            val token = "tok-wake-$idx"
+            val evt = RawTriggerEvent(
+                eventId = "bad-wake-$idx",
+                packageName = "com.google.android.apps.messaging",
+                sourceType = TriggerSourceType.NOTIFICATION_SMS,
+                senderDisplay = "Mother",
+                senderAddress = "+919876543210",
+                messageText = msg,
+                receivedAtMs = System.currentTimeMillis(),
+                replyTokenId = token
+            )
+            TriggerEventBus.emit(evt, dummy)
+            val res = processor.evaluate(evt, bypassIdleCheck = true, isLockedOverride = false)
+            assertTrue("Expected SilentDrop for '$msg' but got $res", res is GateDecision.SilentDrop)
+            assertFalse("ReplyHandle must be invalidated for '$msg'", TriggerEventBus.hasReplyHandle(token))
+        }
+    }
 }

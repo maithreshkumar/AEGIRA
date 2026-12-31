@@ -225,7 +225,6 @@ data class SkillConfig(
     val messagingEnabled: Boolean = false,
     val emergencyAccessEnabled: Boolean = false,
     val idleGraceSeconds: Int = 45,
-    val wakeAliases: List<String> = listOf("aegira", "ajeera", "ajira"),
     val useMockPlannerUntilModelImported: Boolean = true,
     val darkThemeEnabled: Boolean = false
 ) {

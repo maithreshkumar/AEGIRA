@@ -20,15 +20,62 @@ class SecurityPrimitivesTest {
     }
 
     @Test
-    fun wakePhraseMatchesAliasesAndIgnoresNormalMessages() {
+    fun wakePhraseEnforcesStrictHeyAegiraSpecificationAndRejectsBypasses() {
+        // 1-4: Valid "Hey AEGIRA" forms (case variations, normal whitespace, post-phrase punctuation)
         assertEquals("turn on mobile data", WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA, turn on mobile data"))
-        assertEquals("call me.", WakePhraseMatcher.extractCommandIfInvoked("Hey, Ajira, call me."))
-        assertEquals("send location", WakePhraseMatcher.extractCommandIfInvoked("hi ajeera send location"))
-        assertEquals("turn on flashlight", WakePhraseMatcher.extractCommandIfInvoked("👋 Hey, AEGIRA turn on flashlight"))
-        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("Ok Ajira"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("hey aegira status"))
+        assertEquals("turn on flashlight", WakePhraseMatcher.extractCommandIfInvoked("HEY AEGIRA turn on flashlight"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("   HeY   AeGiRa\tstatus"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("Hey\nAEGIRA status"))
+        assertEquals("call mom", WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA: call mom"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA! status"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA - status"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA,"))
+        assertEquals("status", WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA!!!"))
+
+        // 5-7: Bare AEGIRA, alternate greetings, phonetic aliases rejected
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("AEGIRA"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hi AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hello AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Okay AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Ok AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Dear AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Ajeera status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Ajira status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey Ajeera status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey Ajira status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey, Ajira, call me."))
+
+        // 9-10: Mid-sentence, quoted/forwarded, leading punctuation/emojis, suffix/split bypasses rejected
         assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey mom, coming home in 10 mins"))
         assertNull(WakePhraseMatcher.extractCommandIfInvoked("I installed AEGIRA today"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Wait Hey AEGIRA status"))
         assertNull(WakePhraseMatcher.extractCommandIfInvoked("Aegiras app is neat"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRAs status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA_2 status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey AEGIRA/evil"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey, AEGIRA turn on flashlight"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("👋 Hey AEGIRA turn on flashlight"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("> Hey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("\"Hey AEGIRA status\""))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Fwd: Hey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked(", Hey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("!Hey AEGIRA status"))
+
+        // 11: Null, empty, blank, malformed control/bidi/surrogate/punctuation-flood inputs handled safely
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked(null))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked(""))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("   \t\n  "))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("\u0000Hey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("\u001FHey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("\u202EHey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("\u061CHey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey\u00AD AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("Hey\u200BAEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("\uD800Hey AEGIRA status"))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked("!".repeat(5_000) + " Hey AEGIRA status"))
     }
 
     @Test

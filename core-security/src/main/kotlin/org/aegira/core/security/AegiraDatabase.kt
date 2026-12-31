@@ -14,6 +14,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -28,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import org.aegira.core.model.ActivityEntry
 import org.aegira.core.model.ActivityOutcome
 import org.aegira.core.model.AegiraError
@@ -39,6 +41,8 @@ import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.SkillConfig
 import org.aegira.core.model.TriggerSourceType
 import org.aegira.core.model.TrustedContact
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 @Entity(tableName = "trusted_contacts")
 data class TrustedContactEntity(
@@ -304,11 +308,14 @@ data class GateVaultSnapshot(
 
 class AegiraVaultRepository(
     private val db: AegiraDatabase,
-    private val cipher: KeystoreCipher = KeystoreCipher()
+    private val cipher: KeystoreCipher = KeystoreCipher(),
+    internal val onWriteInProgressHook: (suspend () -> Unit)? = null,
+    internal val onLiveAuthPostTransactionHook: (suspend () -> Unit)? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val configMutex = Mutex()
-    private val contactMutex = Mutex()
+    private val policyWriteMutex = Mutex()
+    private val activePolicyWrites = AtomicInteger(0)
+    private val writeNonce = AtomicLong(0L)
     private val _policyRevision = MutableStateFlow(0L)
     val policyRevision: StateFlow<Long> = _policyRevision.asStateFlow()
 
@@ -327,20 +334,48 @@ class AegiraVaultRepository(
 
     /**
      * Reads configuration, trusted contacts, anchor roles, and the current policy revision
-     * inside a single Room transaction so Layer 1 never observes a torn snapshot.
+     * inside a single Room transaction with optimistic write-nonce verification so Layer 1
+     * never observes a torn snapshot against in-memory [policyRevision].
      */
-    suspend fun loadGateSnapshot(): GateVaultSnapshot = db.withTransaction {
-        val revision = _policyRevision.value
-        val config = getSkillConfig()
-        val contacts = getEnabledContactsWithHashes()
-        val anchorRoles = db.iconAnchors().getAll().mapNotNull {
-            runCatching { AnchorRole.valueOf(it.role) }.getOrNull()
-        }.toSet()
-        GateVaultSnapshot(
-            config = config,
-            enabledContactsWithHashes = contacts,
-            anchorRoles = anchorRoles,
-            policyRevision = revision
+    suspend fun loadGateSnapshot(): GateVaultSnapshot {
+        repeat(8) {
+            if (activePolicyWrites.get() == 0) {
+                val nonceBefore = writeNonce.get()
+                val revisionBefore = _policyRevision.value
+                val candidate = db.withTransaction {
+                    val config = getSkillConfig()
+                    val contacts = getEnabledContactsWithHashes()
+                    val anchorRoles = db.iconAnchors().getAll().mapNotNull {
+                        runCatching { AnchorRole.valueOf(it.role) }.getOrNull()
+                    }.toSet()
+                    GateVaultSnapshot(
+                        config = config,
+                        enabledContactsWithHashes = contacts,
+                        anchorRoles = anchorRoles,
+                        policyRevision = revisionBefore
+                    )
+                }
+                if (activePolicyWrites.get() == 0 &&
+                    writeNonce.get() == nonceBefore &&
+                    _policyRevision.value == revisionBefore
+                ) {
+                    return candidate
+                }
+            }
+            kotlinx.coroutines.yield()
+        }
+        return GateVaultSnapshot(
+            config = SkillConfig(
+                flashlightEnabled = false,
+                mobileDataEnabled = false,
+                statusAndLocationEnabled = false,
+                callingAndNavigationEnabled = false,
+                messagingEnabled = false,
+                emergencyAccessEnabled = false
+            ),
+            enabledContactsWithHashes = emptyList(),
+            anchorRoles = emptySet(),
+            policyRevision = _policyRevision.value
         )
     }
 
@@ -354,9 +389,12 @@ class AegiraVaultRepository(
         db.trustedContacts().getById(id)?.let { entity -> toDomain(entity) to entity.codeWordHash }
 
     /**
-     * Authoritative live authorization lookup against persisted Room state.
-     * - Returns null if contact was deleted, disabled, failed decryption, or policyRevision changed.
-     * - Rejects any codeword transition including null -> non-null when [enforceCodeWordSnapshot] is true.
+     * Authoritative fail-closed live authorization lookup against persisted Room state.
+     * - Wraps contact + config lookup in a single Room transaction AND validates write-epoch /
+     *   in-memory [policyRevision] consistency both before and after the transaction so
+     *   SQLite-to-memory interleaving can never return stale authorization.
+     * - Fails closed (returns null) if a concurrent policy write overlaps, contact is deleted/
+     *   disabled/unreadable, codeword snapshot mismatched, or [SkillConfigEntity] is corrupt.
      */
     suspend fun resolveLiveAuthorization(
         contactId: String,
@@ -366,32 +404,60 @@ class AegiraVaultRepository(
         enforceCodeWordSnapshot: Boolean = true,
         expectedPolicyRevision: Long? = null
     ): LiveContactAuthorization? {
-        val currentRevision = _policyRevision.value
-        if (expectedPolicyRevision != null && currentRevision != expectedPolicyRevision) {
+        if (activePolicyWrites.get() > 0) return null
+        val nonceBefore = writeNonce.get()
+        val revBefore = _policyRevision.value
+        if (expectedPolicyRevision != null && revBefore != expectedPolicyRevision) {
             return null
         }
-        val entity = db.trustedContacts().getById(contactId) ?: return null
-        if (!entity.enabled) return null
-        if (enforceCodeWordSnapshot && entity.codeWordHash != expectedCodeWordHash) {
+
+        val candidate = try {
+            db.withTransaction {
+                val entity = db.trustedContacts().getById(contactId) ?: return@withTransaction null
+                if (!entity.enabled) return@withTransaction null
+                if (enforceCodeWordSnapshot && entity.codeWordHash != expectedCodeWordHash) {
+                    return@withTransaction null
+                }
+                val contact = toDomain(entity)
+                if (!contact.enabled || contact.displayName.isBlank() || contact.phoneOrEmail.isBlank()) {
+                    return@withTransaction null
+                }
+                val config = decodeStrictSkillConfig(db.skillConfig().get()) ?: return@withTransaction null
+                val auth = PermissionPolicy.authorize(
+                    contactCapabilities = contact.capabilities,
+                    globalCapabilities = config.enabledCapabilities(),
+                    isDeviceLocked = isDeviceLocked,
+                    contactEnabled = contact.enabled,
+                    emergencyCodeWordVerified = emergencyCodeWordVerified,
+                    contactAllowSmsFallback = contact.allowSmsFallback
+                )
+                LiveContactAuthorization(
+                    contact = contact,
+                    config = config,
+                    authorization = auth,
+                    policyRevision = revBefore
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return null
+        } ?: return null
+
+        onLiveAuthPostTransactionHook?.invoke()
+
+        // Unconditional post-transaction consistency check (even when expectedPolicyRevision == null):
+        // reject if any write overlapped or policyRevision drifted since snapshot start.
+        val revAfter = _policyRevision.value
+        val nonceAfter = writeNonce.get()
+        if (activePolicyWrites.get() > 0 ||
+            nonceAfter != nonceBefore ||
+            revAfter != revBefore ||
+            (expectedPolicyRevision != null && revAfter != expectedPolicyRevision)
+        ) {
             return null
         }
-        val contact = toDomain(entity)
-        if (!contact.enabled) return null
-        val config = getSkillConfig()
-        val auth = PermissionPolicy.authorize(
-            contactCapabilities = contact.capabilities,
-            globalCapabilities = config.enabledCapabilities(),
-            isDeviceLocked = isDeviceLocked,
-            contactEnabled = contact.enabled,
-            emergencyCodeWordVerified = emergencyCodeWordVerified,
-            contactAllowSmsFallback = contact.allowSmsFallback
-        )
-        return LiveContactAuthorization(
-            contact = contact,
-            config = config,
-            authorization = auth,
-            policyRevision = currentRevision
-        )
+        return candidate
     }
 
     suspend fun saveContact(
@@ -399,38 +465,58 @@ class AegiraVaultRepository(
         plainCodeWord: String?,
         keepExistingCodeWordIfBlank: Boolean = false
     ) {
-        contactMutex.withLock {
-            val trimmedCode = plainCodeWord?.trim().orEmpty()
-            val existingEntity = db.trustedContacts().getById(contact.id)
-            val codeHash = when {
-                trimmedCode.isNotEmpty() -> Sha256Verifier.hashString(trimmedCode.lowercase())
-                keepExistingCodeWordIfBlank -> existingEntity?.codeWordHash
-                else -> null
+        policyWriteMutex.withLock {
+            activePolicyWrites.incrementAndGet()
+            writeNonce.incrementAndGet()
+            try {
+                onWriteInProgressHook?.invoke()
+                db.withTransaction {
+                    val trimmedCode = plainCodeWord?.trim().orEmpty()
+                    val existingEntity = db.trustedContacts().getById(contact.id)
+                    val codeHash = when {
+                        trimmedCode.isNotEmpty() -> Sha256Verifier.hashString(trimmedCode.lowercase())
+                        keepExistingCodeWordIfBlank -> existingEntity?.codeWordHash
+                        else -> null
+                    }
+                    val entity = TrustedContactEntity(
+                        id = contact.id,
+                        contactLookupKey = contact.contactLookupKey,
+                        displayNameEnc = cipher.encrypt(contact.displayName),
+                        phoneOrEmailEnc = cipher.encrypt(contact.phoneOrEmail),
+                        codeWordHash = codeHash,
+                        permissionNoteEnc = cipher.encrypt(contact.permissionNote.trim()),
+                        capabilitiesJson = json.encodeToString(contact.capabilities.toList()),
+                        allowSmsFallback = contact.allowSmsFallback,
+                        needsPermissionReview = contact.needsPermissionReview,
+                        enabled = contact.enabled
+                    )
+                    db.trustedContacts().upsert(entity)
+                }
+                _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+                _policyRevision.update { it + 1L }
+            } finally {
+                writeNonce.incrementAndGet()
+                activePolicyWrites.decrementAndGet()
             }
-            val entity = TrustedContactEntity(
-                id = contact.id,
-                contactLookupKey = contact.contactLookupKey,
-                displayNameEnc = cipher.encrypt(contact.displayName),
-                phoneOrEmailEnc = cipher.encrypt(contact.phoneOrEmail),
-                codeWordHash = codeHash,
-                permissionNoteEnc = cipher.encrypt(contact.permissionNote.trim()),
-                capabilitiesJson = json.encodeToString(contact.capabilities.toList()),
-                allowSmsFallback = contact.allowSmsFallback,
-                needsPermissionReview = contact.needsPermissionReview,
-                enabled = contact.enabled
-            )
-            db.trustedContacts().upsert(entity)
-            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
-            _policyRevision.update { it + 1L }
         }
         _permissionChanges.emit(PermissionChangeEvent.ContactUpdated(contact.id))
     }
 
     suspend fun deleteContact(id: String) {
-        contactMutex.withLock {
-            db.trustedContacts().deleteById(id)
-            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
-            _policyRevision.update { it + 1L }
+        policyWriteMutex.withLock {
+            activePolicyWrites.incrementAndGet()
+            writeNonce.incrementAndGet()
+            try {
+                onWriteInProgressHook?.invoke()
+                db.withTransaction {
+                    db.trustedContacts().deleteById(id)
+                }
+                _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+                _policyRevision.update { it + 1L }
+            } finally {
+                writeNonce.incrementAndGet()
+                activePolicyWrites.decrementAndGet()
+            }
         }
         _permissionChanges.emit(PermissionChangeEvent.ContactRemoved(id))
     }
@@ -529,45 +615,84 @@ class AegiraVaultRepository(
         decodeSkillConfigFailClosed(db.skillConfig().get())
 
     suspend fun saveSkillConfig(config: SkillConfig) {
-        configMutex.withLock {
-            db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = json.encodeToString(config)))
-            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
-            _policyRevision.update { it + 1L }
+        policyWriteMutex.withLock {
+            activePolicyWrites.incrementAndGet()
+            writeNonce.incrementAndGet()
+            try {
+                onWriteInProgressHook?.invoke()
+                db.withTransaction {
+                    db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = json.encodeToString(config)))
+                }
+                _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+                _policyRevision.update { it + 1L }
+            } finally {
+                writeNonce.incrementAndGet()
+                activePolicyWrites.decrementAndGet()
+            }
         }
         _permissionChanges.emit(PermissionChangeEvent.GlobalConfigUpdated)
     }
 
     /**
-     * Atomic read-modify-write update under [configMutex] to prevent stale UI snapshot overwrites.
+     * Atomic read-modify-write update under [policyWriteMutex] and SQLite transaction to prevent
+     * stale UI snapshot overwrites.
      */
     suspend fun updateSkillConfig(transform: (SkillConfig) -> SkillConfig): SkillConfig {
-        val updated = configMutex.withLock {
-            val current = getSkillConfig()
-            val next = transform(current)
-            db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = json.encodeToString(next)))
-            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
-            _policyRevision.update { it + 1L }
-            next
+        val updated = policyWriteMutex.withLock {
+            activePolicyWrites.incrementAndGet()
+            writeNonce.incrementAndGet()
+            try {
+                onWriteInProgressHook?.invoke()
+                val next = db.withTransaction {
+                    val current = getSkillConfig()
+                    val transformed = transform(current)
+                    db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = json.encodeToString(transformed)))
+                    transformed
+                }
+                _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+                _policyRevision.update { it + 1L }
+                next
+            } finally {
+                writeNonce.incrementAndGet()
+                activePolicyWrites.decrementAndGet()
+            }
         }
         _permissionChanges.emit(PermissionChangeEvent.GlobalConfigUpdated)
         return updated
     }
 
-    private fun decodeSkillConfigFailClosed(entity: SkillConfigEntity?): SkillConfig {
+    private fun decodeStrictSkillConfig(entity: SkillConfigEntity?): SkillConfig? {
         entity ?: return SkillConfig()
         return runCatching {
+            val parsed = json.parseToJsonElement(entity.configJson) as? JsonObject ?: return null
+            if (parsed.keys.none { it in KNOWN_SKILL_CONFIG_KEYS }) return null
             json.decodeFromString<SkillConfig>(entity.configJson)
-        }.getOrElse {
-            SkillConfig(
-                flashlightEnabled = false,
-                mobileDataEnabled = false,
-                statusAndLocationEnabled = false,
-                callingAndNavigationEnabled = false,
-                messagingEnabled = false,
-                emergencyAccessEnabled = false
-            )
-        }
+        }.getOrNull()
     }
+
+    private companion object {
+        val KNOWN_SKILL_CONFIG_KEYS = setOf(
+            "flashlightEnabled",
+            "mobileDataEnabled",
+            "statusAndLocationEnabled",
+            "callingAndNavigationEnabled",
+            "messagingEnabled",
+            "emergencyAccessEnabled",
+            "idleGraceSeconds",
+            "useMockPlannerUntilModelImported",
+            "darkThemeEnabled"
+        )
+    }
+
+    private fun decodeSkillConfigFailClosed(entity: SkillConfigEntity?): SkillConfig =
+        decodeStrictSkillConfig(entity) ?: SkillConfig(
+            flashlightEnabled = false,
+            mobileDataEnabled = false,
+            statusAndLocationEnabled = false,
+            callingAndNavigationEnabled = false,
+            messagingEnabled = false,
+            emergencyAccessEnabled = false
+        )
 
     private fun toDomain(entity: TrustedContactEntity): TrustedContact {
         var integrityError = false

@@ -88,8 +88,8 @@ class Layer1GateProcessor(
         val config = vaultSnapshot.config
         val contacts = vaultSnapshot.enabledContactsWithHashes
 
-        // 5. Deterministic anchored wake-phrase check ("Hey AEGIRA", "Ajeera", etc.)
-        val afterWake = WakePhraseMatcher.extractCommandIfInvoked(sanitized, config.wakeAliases)
+        // 5. Deterministic anchored wake-phrase check (strictly "Hey AEGIRA" at start)
+        val afterWake = WakePhraseMatcher.extractCommandIfInvoked(sanitized)
         if (afterWake == null) {
             TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
             return GateDecision.SilentDrop(SilentDropReason.WAKE_PHRASE_MISS)

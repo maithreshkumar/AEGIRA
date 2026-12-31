@@ -80,7 +80,7 @@ object InputSanitizer {
     const val MAX_COMMAND_LENGTH = 280
 
     private val invisibleCharsRegex = Regex(
-        "[\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cc}&&[^\\n\\t]]"
+        "[\\u00AD\\u061C\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cc}&&[^\\n\\t]]"
     )
     private val whitespaceRegex = Regex("\\s+")
 
@@ -95,32 +95,46 @@ object InputSanitizer {
 }
 
 /**
- * Deterministic wake-phrase matcher supporting natural voice-to-text aliases
- * such as "Hey AEGIRA", "Hey, AEGIRA", "Ajeera", "Ajira".
+ * Deterministic anchored wake-phrase matcher enforcing the approved specification:
+ * - Only accepts exact "Hey AEGIRA" (case-insensitive) at the start of eligible messages.
+ * - Allows normal whitespace variations and normal punctuation/whitespace immediately after the phrase.
+ * - Rejects bare "AEGIRA", alternate greetings ("Hi/Hello/Ok/Okay/Dear AEGIRA"), phonetic aliases,
+ *   configurable alias expansion, leading punctuation/emojis, mid-sentence wake phrases, and
+ *   malformed/null inputs.
  */
 object WakePhraseMatcher {
-    private val defaultAliases = listOf("aegira", "ajeera", "ajira")
-    private val leadIn = Regex(
-        "^[\\p{So}\\p{P}\\s]*(?:(?:hey|hi|ok|okay|hello|dear)[,.:;!?\\s-]+)?(?:%ALIASES%)(?![a-z0-9])[,.:;!?\\s-]*(.*)$",
+    private val malformedCharRegex = Regex("[\\p{Cc}\\p{Cf}&&[^\\n\\r\\t]]")
+    private val outerWhitespaceRegex = Regex("^[ \\t\\r\\n\\u00A0]+|[ \\t\\r\\n\\u00A0]+$")
+    private val exactWakeRegex = Regex(
+        "^hey[ \\t\\r\\n\\u00A0]+aegira(?![\\p{L}\\p{N}_])(?:[ \\t\\r\\n\\u00A0]*[,.:;!?]+[ \\t\\r\\n\\u00A0\\-]*|[ \\t\\r\\n\\u00A0]+(?:-[ \\t\\r\\n\\u00A0]+)?|$)(.*)$",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
 
-    fun extractCommandIfInvoked(
-        sanitizedText: String,
-        aliases: List<String> = defaultAliases
-    ): String? {
-        val normalizedAliases = aliases
-            .map { it.trim().lowercase() }
-            .filter { it.length >= 4 }
-            .ifEmpty { defaultAliases }
-            .joinToString("|") { Regex.escape(it) }
+    private fun hasUnpairedSurrogate(text: String): Boolean {
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 >= text.length || !Character.isLowSurrogate(text[i + 1])) return true
+                i += 2
+            } else if (Character.isLowSurrogate(ch)) {
+                return true
+            } else {
+                i += 1
+            }
+        }
+        return false
+    }
 
-        val dynamicRegex = Regex(
-            leadIn.pattern.replace("%ALIASES%", normalizedAliases),
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-        )
-        val match = dynamicRegex.matchEntire(sanitizedText.trim()) ?: return null
-        val remainder = match.groupValues.getOrNull(1)?.trim().orEmpty()
+    fun extractCommandIfInvoked(sanitizedText: String?): String? {
+        if (sanitizedText.isNullOrEmpty()) return null
+        if (hasUnpairedSurrogate(sanitizedText) || malformedCharRegex.containsMatchIn(sanitizedText)) {
+            return null
+        }
+        val trimmed = outerWhitespaceRegex.replace(sanitizedText, "")
+        if (trimmed.isEmpty()) return null
+        val match = exactWakeRegex.matchEntire(trimmed) ?: return null
+        val remainder = outerWhitespaceRegex.replace(match.groupValues.getOrNull(1).orEmpty(), "")
         return remainder.ifEmpty { "status" }
     }
 }

@@ -624,4 +624,246 @@ class DatabaseMigrationAndVaultTest {
         assertTrue(snap.config.messagingEnabled)
         assertTrue(snap.config.emergencyAccessEnabled)
     }
+
+    @Test
+    fun resolveLiveAuthorizationFailsClosedOnInFlightAndMidLookupPolicyChanges() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AegiraDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+            .also { openedDbs += it }
+        val cipher = JvmAesGcmCipher()
+
+        val contact = TrustedContact(
+            id = "c-race",
+            contactLookupKey = "k-race",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(
+                ContactCapability.TOGGLE_FLASHLIGHT,
+                ContactCapability.SEND_MESSAGES,
+                ContactCapability.SHARE_LOCATION
+            ),
+            enabled = true
+        )
+
+        // Part A: In-flight write (activePolicyWrites > 0) forces resolveLiveAuthorization to fail closed (null)
+        val writeEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val allowWriteFinish = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var armWriteHook = false
+        val repoA = AegiraVaultRepository(
+            db = db,
+            cipher = cipher,
+            onWriteInProgressHook = {
+                if (armWriteHook) {
+                    writeEntered.complete(Unit)
+                    allowWriteFinish.await()
+                }
+            }
+        )
+        repoA.saveContact(contact, plainCodeWord = null)
+        repoA.saveSkillConfig(SkillConfig(flashlightEnabled = true, statusAndLocationEnabled = true, messagingEnabled = true))
+
+        // Baseline valid lookup succeeds
+        val baselineRev = repoA.policyRevision.value
+        assertNotNull(
+            repoA.resolveLiveAuthorization(
+                contactId = contact.id,
+                isDeviceLocked = false,
+                expectedPolicyRevision = baselineRev
+            )
+        )
+
+        armWriteHook = true
+        val concurrentRevoke = async(Dispatchers.Default) {
+            repoA.saveContact(contact.copy(enabled = false), plainCodeWord = null)
+        }
+        kotlinx.coroutines.withTimeout(5_000L) { writeEntered.await() }
+        // Lookup overlaps active mutation -> must return null even with expectedPolicyRevision = null
+        assertNull(repoA.resolveLiveAuthorization(contactId = contact.id, isDeviceLocked = false, expectedPolicyRevision = null))
+        allowWriteFinish.complete(Unit)
+        concurrentRevoke.await()
+        armWriteHook = false
+        assertNull(repoA.resolveLiveAuthorization(contactId = contact.id, isDeviceLocked = false, expectedPolicyRevision = null))
+
+        // Part B: Policy mutation finishing AFTER transaction read and BEFORE final validation fails closed (null)
+        suspend fun verifyPostReadMutationFailsClosed(
+            caseLabel: String,
+            setupAction: suspend (AegiraVaultRepository) -> Unit,
+            midLookupMutation: suspend (AegiraVaultRepository) -> Unit
+        ) {
+            val postReadEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val allowPostReadFinish = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var armed = false
+            lateinit var repoB: AegiraVaultRepository
+            repoB = AegiraVaultRepository(
+                db = db,
+                cipher = cipher,
+                onLiveAuthPostTransactionHook = {
+                    if (armed) {
+                        postReadEntered.complete(Unit)
+                        allowPostReadFinish.await()
+                    }
+                }
+            )
+            setupAction(repoB)
+            armed = true
+            val lookupDeferred = async(Dispatchers.Default) {
+                // Intentionally pass expectedPolicyRevision = null to prove internal consistency does NOT depend on caller passing revision!
+                repoB.resolveLiveAuthorization(contactId = contact.id, isDeviceLocked = false, expectedPolicyRevision = null)
+            }
+            kotlinx.coroutines.withTimeout(5_000L) { postReadEntered.await() }
+            midLookupMutation(repoB)
+            allowPostReadFinish.complete(Unit)
+            val result = lookupDeferred.await()
+            assertNull("Expected null fail-closed result for mid-lookup mutation: $caseLabel", result)
+        }
+
+        // 1. Revocation (contact disabled) during lookup
+        verifyPostReadMutationFailsClosed(
+            caseLabel = "contact disabled mid-lookup",
+            setupAction = { r ->
+                r.saveContact(contact, plainCodeWord = null)
+                r.saveSkillConfig(SkillConfig(flashlightEnabled = true, statusAndLocationEnabled = true, messagingEnabled = true))
+            },
+            midLookupMutation = { r ->
+                r.saveContact(contact.copy(enabled = false), plainCodeWord = null)
+            }
+        )
+
+        // 2. Contact deleted during lookup
+        verifyPostReadMutationFailsClosed(
+            caseLabel = "contact deleted mid-lookup",
+            setupAction = { r ->
+                r.saveContact(contact, plainCodeWord = null)
+            },
+            midLookupMutation = { r ->
+                r.deleteContact(contact.id)
+            }
+        )
+
+        // 3. Global policy change during lookup
+        verifyPostReadMutationFailsClosed(
+            caseLabel = "global policy updated mid-lookup",
+            setupAction = { r ->
+                r.saveContact(contact, plainCodeWord = null)
+                r.saveSkillConfig(SkillConfig(flashlightEnabled = true, statusAndLocationEnabled = true, messagingEnabled = true))
+            },
+            midLookupMutation = { r ->
+                r.updateSkillConfig { it.copy(statusAndLocationEnabled = false) }
+            }
+        )
+
+        // 4. Contact capability downgrade during lookup
+        verifyPostReadMutationFailsClosed(
+            caseLabel = "contact capabilities reduced mid-lookup",
+            setupAction = { r ->
+                r.saveContact(contact, plainCodeWord = null)
+            },
+            midLookupMutation = { r ->
+                r.saveContact(contact.copy(capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT)), plainCodeWord = null)
+            }
+        )
+
+        // 5. Codeword added / rotated during lookup
+        verifyPostReadMutationFailsClosed(
+            caseLabel = "codeword added mid-lookup",
+            setupAction = { r ->
+                r.saveContact(contact, plainCodeWord = null)
+            },
+            midLookupMutation = { r ->
+                r.saveContact(contact.copy(hasCodeWord = true), plainCodeWord = "iris")
+            }
+        )
+
+        // 6. Expected policy revision mismatch -> null
+        repoA.saveContact(contact, plainCodeWord = null)
+        val currentRev = repoA.policyRevision.value
+        assertNull(
+            repoA.resolveLiveAuthorization(
+                contactId = contact.id,
+                isDeviceLocked = false,
+                expectedPolicyRevision = currentRev - 1L
+            )
+        )
+
+        // 7. Corrupt / empty / unrecognized SkillConfigEntity JSON fails closed in resolveLiveAuthorization even for an intact valid contact
+        db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = "{CORRUPT_CONFIG_JSON"))
+        assertNull(repoA.resolveLiveAuthorization(contactId = contact.id, isDeviceLocked = false, expectedPolicyRevision = null))
+        assertTrue(repoA.getSkillConfig().enabledCapabilities().isEmpty())
+        db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = "{}"))
+        assertNull(repoA.resolveLiveAuthorization(contactId = contact.id, isDeviceLocked = false, expectedPolicyRevision = null))
+        assertTrue(repoA.getSkillConfig().enabledCapabilities().isEmpty())
+        db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = """{"unknownKey":true}"""))
+        assertNull(repoA.resolveLiveAuthorization(contactId = contact.id, isDeviceLocked = false, expectedPolicyRevision = null))
+        assertTrue(repoA.getSkillConfig().enabledCapabilities().isEmpty())
+    }
+
+    @Test
+    fun concurrentLiveAuthorizationLookupsAndPolicyUpdatesMaintainConsistentSnapshots() = runBlocking(Dispatchers.Default) {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AegiraDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+            .also { openedDbs += it }
+        val repo = AegiraVaultRepository(db, JvmAesGcmCipher())
+        val baseContact = TrustedContact(
+            id = "c-hammer",
+            contactLookupKey = "k-hammer",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.SHARE_LOCATION),
+            enabled = true
+        )
+        repo.saveContact(baseContact, plainCodeWord = null)
+        repo.saveSkillConfig(SkillConfig(flashlightEnabled = true, statusAndLocationEnabled = true))
+
+        val stopHammer = java.util.concurrent.atomic.AtomicBoolean(false)
+        val inconsistencies = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val readerJobs = (1..4).map {
+            async {
+                while (!stopHammer.get()) {
+                    val live = repo.resolveLiveAuthorization("c-hammer", isDeviceLocked = false, expectedPolicyRevision = null)
+                    if (live != null) {
+                        val expectedIntersection = live.contact.capabilities.intersect(live.config.enabledCapabilities())
+                        if (live.authorization.effectiveCapabilities != expectedIntersection) {
+                            inconsistencies.incrementAndGet()
+                        }
+                    }
+                    repo.loadGateSnapshot()
+                    kotlinx.coroutines.yield()
+                }
+            }
+        }
+
+        val writerJob = async {
+            repeat(25) { iter ->
+                val enabledLoc = iter % 2 == 0
+                repo.saveContact(
+                    baseContact.copy(
+                        capabilities = if (enabledLoc) {
+                            setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.SHARE_LOCATION)
+                        } else {
+                            setOf(ContactCapability.TOGGLE_FLASHLIGHT)
+                        }
+                    ),
+                    plainCodeWord = null
+                )
+                repo.updateSkillConfig { it.copy(statusAndLocationEnabled = enabledLoc) }
+            }
+            // Final authoritative revocation: disable contact
+            repo.saveContact(baseContact.copy(enabled = false), plainCodeWord = null)
+            stopHammer.set(true)
+        }
+
+        writerJob.await()
+        readerJobs.awaitAll()
+        assertEquals(0, inconsistencies.get())
+        // Stale snapshot or revoked contact cannot succeed after final revocation
+        assertNull(repo.resolveLiveAuthorization("c-hammer", isDeviceLocked = false, expectedPolicyRevision = null))
+        assertNull(repo.resolveLiveAuthorization("c-hammer", isDeviceLocked = false, expectedPolicyRevision = 1L))
+    }
 }

@@ -182,6 +182,7 @@ class GroundedActionExecutorPolicyTest {
 
     @Before
     fun setup() {
+        AegiraAccessibilityBridge.clearEmergencyStop()
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         db = Room.inMemoryDatabaseBuilder(ctx, AegiraDatabase::class.java)
             .allowMainThreadQueries()
@@ -202,6 +203,7 @@ class GroundedActionExecutorPolicyTest {
 
     @After
     fun tearDown() {
+        AegiraAccessibilityBridge.clearEmergencyStop()
         db.close()
     }
 
@@ -612,5 +614,65 @@ class GroundedActionExecutorPolicyTest {
         )
         assertTrue(resWrongPkg is ExecutionResult.Stopped)
         assertEquals(AegiraErrorCode.POST_CONDITION_FAILED, (resWrongPkg as ExecutionResult.Stopped).error.code)
+    }
+
+    @Test
+    fun executePlanNeverClearsActiveOrNewerEmergencyStop() = runBlocking {
+        val contact = TrustedContact(
+            id = "c-stop",
+            contactLookupKey = "k-stop",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT)
+        )
+        vault.saveContact(contact, null)
+        vault.saveSkillConfig(SkillConfig(flashlightEnabled = true))
+        val snap = vault.loadGateSnapshot()
+        val auth = PermissionPolicy.authorize(contact.capabilities, snap.config.enabledCapabilities(), false)
+
+        val torchPlan = ActionPlan(
+            requestId = "r-torch-stop",
+            summary = "Turn on flashlight",
+            steps = listOf(ActionStep(0, ActionType.TOGGLE_FLASHLIGHT, "Torch ON", desiredState = DesiredToggleState.ON)),
+            plannedBy = PlannerSource.DETERMINISTIC_MOCK,
+            confidence = 0.99f
+        )
+
+        // 1. Active Emergency STOP before executePlan must NEVER be cleared by executePlan
+        torch.state = false
+        torch.calls.clear()
+        val entryEpoch = AegiraAccessibilityBridge.currentStopEpoch()
+        AegiraAccessibilityBridge.requestEmergencyStop(invokeCallback = false)
+        val resActiveStop = executor.executePlan(
+            plan = torchPlan,
+            sourceType = TriggerSourceType.DRY_RUN_TEST,
+            contactId = "c-stop",
+            contactLabel = "Mom",
+            initialAllowedActions = auth.allowedActions,
+            expectedPolicyRevision = snap.policyRevision,
+            expectedStopEpoch = entryEpoch
+        )
+        assertTrue(resActiveStop is ExecutionResult.Stopped)
+        assertEquals(0, (resActiveStop as ExecutionResult.Stopped).stepsCompleted)
+        assertEquals(AegiraErrorCode.USER_EMERGENCY_STOP, resActiveStop.error.code)
+        assertTrue("Emergency stop flag must stay set", AegiraAccessibilityBridge.emergencyStopRequested.get())
+        assertTrue("No side-effect calls may occur", torch.calls.isEmpty())
+
+        // 2. Stale expectedStopEpoch even after latch reset in another harness fails closed cleanly
+        AegiraAccessibilityBridge.clearEmergencyStop()
+        val resEpochMismatch = executor.executePlan(
+            plan = torchPlan,
+            sourceType = TriggerSourceType.DRY_RUN_TEST,
+            contactId = "c-stop",
+            contactLabel = "Mom",
+            initialAllowedActions = auth.allowedActions,
+            expectedPolicyRevision = snap.policyRevision,
+            expectedStopEpoch = entryEpoch // superseded by newer stopEpoch
+        )
+        assertTrue(resEpochMismatch is ExecutionResult.Stopped)
+        assertEquals(0, (resEpochMismatch as ExecutionResult.Stopped).stepsCompleted)
+        assertEquals(AegiraErrorCode.USER_EMERGENCY_STOP, resEpochMismatch.error.code)
+        assertTrue(torch.calls.isEmpty())
     }
 }
