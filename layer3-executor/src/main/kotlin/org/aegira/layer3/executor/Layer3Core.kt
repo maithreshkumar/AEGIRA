@@ -25,6 +25,8 @@ import android.widget.TextView
 import org.aegira.layer1.gate.PresenceMonitor
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
@@ -39,10 +41,14 @@ object AegiraAccessibilityBridge {
         get() = serviceInstance != null
 
     val emergencyStopRequested = AtomicBoolean(false)
+    val revocationStopRequested = AtomicBoolean(false)
 
     /** Callback wired by AegiraRuntime to IMMEDIATELY cancel active coroutine Job + unload AI. */
     @Volatile
     var onEmergencyStopCallback: (() -> Unit)? = null
+
+    fun isStopOrRevoked(): Boolean =
+        emergencyStopRequested.get() || revocationStopRequested.get()
 
     fun requestEmergencyStop() {
         val firstTrigger = emergencyStopRequested.compareAndSet(false, true)
@@ -52,8 +58,14 @@ object AegiraAccessibilityBridge {
         }
     }
 
+    fun requestRevocationStop() {
+        revocationStopRequested.compareAndSet(false, true)
+        serviceInstance?.overlayController?.hideAll()
+    }
+
     fun clearEmergencyStop() {
         emergencyStopRequested.set(false)
+        revocationStopRequested.set(false)
     }
 }
 
@@ -100,7 +112,7 @@ class AegiraAccessibilityService : AccessibilityService() {
     }
 
     suspend fun performVisibleTap(x: Float, y: Float, stepLabel: String): Boolean {
-        if (AegiraAccessibilityBridge.emergencyStopRequested.get()) return false
+        if (AegiraAccessibilityBridge.isStopOrRevoked() || !currentCoroutineContext().isActive) return false
         overlayController.showTouchRipple(x, y, stepLabel)
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 110L)
@@ -116,7 +128,7 @@ class AegiraAccessibilityService : AccessibilityService() {
         durationMs: Long,
         stepLabel: String
     ): Boolean {
-        if (AegiraAccessibilityBridge.emergencyStopRequested.get()) return false
+        if (AegiraAccessibilityBridge.isStopOrRevoked() || !currentCoroutineContext().isActive) return false
         overlayController.showSwipeTrail(startX, startY, endX, endY, stepLabel)
         val path = Path().apply {
             moveTo(startX, startY)
@@ -127,8 +139,14 @@ class AegiraAccessibilityService : AccessibilityService() {
         return dispatchGestureAwait(gesture)
     }
 
-    private suspend fun dispatchGestureAwait(gesture: GestureDescription): Boolean =
-        suspendCancellableCoroutine { cont ->
+    /**
+     * Note on Android OS Binder boundary: once AccessibilityService.dispatchGesture() is accepted by
+     * Android system_server, that individual dispatched gesture executes asynchronously in OS UI;
+     * pre-dispatch checks ensure revoked tasks never initiate new gestures.
+     */
+    private suspend fun dispatchGestureAwait(gesture: GestureDescription): Boolean {
+        if (AegiraAccessibilityBridge.isStopOrRevoked() || !currentCoroutineContext().isActive) return false
+        return suspendCancellableCoroutine { cont ->
             val ok = dispatchGesture(
                 gesture,
                 object : GestureResultCallback() {
@@ -144,6 +162,7 @@ class AegiraAccessibilityService : AccessibilityService() {
             )
             if (!ok && cont.isActive) cont.resume(false)
         }
+    }
 }
 
 /**
@@ -373,12 +392,16 @@ class TouchOverlayController(private val service: AccessibilityService) {
  * Works across ALL Android brands (Vivo, Samsung, Xiaomi, Pixel, etc.),
  * even while the phone is locked, with zero touch failure and minimal battery.
  */
-class TorchController(private val context: Context) {
-    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+open class TorchController(private val context: Context) {
+    private val cameraManager by lazy { context.getSystemService(Context.CAMERA_SERVICE) as CameraManager }
     @Volatile
     private var lastKnownTorchOn: Boolean = false
+    @Volatile
+    private var observedTorchState: Boolean? = null
 
-    fun setTorch(desiredOn: Boolean): Boolean {
+    open fun readTorchState(): Boolean? = observedTorchState
+
+    open fun setTorch(desiredOn: Boolean): Boolean {
         return runCatching {
             val camId = cameraManager.cameraIdList.firstOrNull { id ->
                 val chars = cameraManager.getCameraCharacteristics(id)
@@ -387,11 +410,12 @@ class TorchController(private val context: Context) {
             } ?: return false
             cameraManager.setTorchMode(camId, desiredOn)
             lastKnownTorchOn = desiredOn
+            observedTorchState = desiredOn
             true
         }.getOrDefault(false)
     }
 
-    fun toggle(): Boolean = setTorch(!lastKnownTorchOn)
+    open fun toggle(): Boolean = setTorch(!lastKnownTorchOn)
 }
 
 /**

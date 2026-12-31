@@ -8,29 +8,45 @@ import android.content.pm.PackageManager
 import android.provider.Settings
 import android.text.TextUtils
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import org.aegira.core.model.ActionPlan
+import org.aegira.core.model.ActionType
 import org.aegira.core.model.ActivityEntry
 import org.aegira.core.model.ActivityOutcome
 import org.aegira.core.model.AegiraError
+import org.aegira.core.model.AegiraErrorCode
 import org.aegira.core.model.AegiraErrors
 import org.aegira.core.model.AnchorRole
 import org.aegira.core.model.NormalizedBox
+import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.RawTriggerEvent
+import org.aegira.core.model.SkillConfig
 import org.aegira.core.model.TriggerSourceType
+import org.aegira.core.model.TrustedContact
 import org.aegira.core.security.AegiraDatabase
 import org.aegira.core.security.AegiraVaultRepository
+import org.aegira.core.security.KeystoreCipher
+import org.aegira.core.security.KeystoreSecurityStatus
+import org.aegira.core.security.PermissionChangeEvent
 import org.aegira.layer1.gate.DeterministicResponder
 import org.aegira.layer1.gate.GateDecision
 import org.aegira.layer1.gate.Layer1GateProcessor
 import org.aegira.layer1.gate.PhoneContactsRepository
+import org.aegira.layer1.gate.PresenceMonitor
 import org.aegira.layer1.gate.StatusSnapshotCollector
 import org.aegira.layer1.gate.TriggerEventBus
 import org.aegira.layer2.brain.DeterministicMockPlanner
@@ -39,13 +55,14 @@ import org.aegira.layer2.brain.LiteRtLmPlannerEngine
 import org.aegira.layer2.brain.LocalPlannerEngine
 import org.aegira.layer2.brain.OfflineModelStore
 import org.aegira.layer2.brain.PlanValidationException
+import org.aegira.layer3.executor.AccessibilityActionDriver
 import org.aegira.layer3.executor.AegiraAccessibilityBridge
-import org.aegira.layer3.executor.EmergencyUnlockController
 import org.aegira.layer3.executor.ExecutionResult
 import org.aegira.layer3.executor.GroundedActionExecutor
 import org.aegira.layer3.executor.TorchController
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 class AegiraApplication : Application() {
     lateinit var runtime: AegiraRuntime
@@ -58,19 +75,48 @@ class AegiraApplication : Application() {
     }
 }
 
-class AegiraRuntime(private val context: Context) {
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+class AegiraRuntime(
+    private val context: Context,
+    val database: AegiraDatabase = AegiraDatabase.getInstance(context),
+    private val keystoreCipher: KeystoreCipher = KeystoreCipher(),
+    val contactsRepo: PhoneContactsRepository = PhoneContactsRepository(context),
+    val modelStore: OfflineModelStore = OfflineModelStore(context),
+    val responder: DeterministicResponder = DeterministicResponder(context),
+    val torchController: TorchController = TorchController(context),
+    private val isLockedProvider: () -> Boolean = { PresenceMonitor.isCurrentlyLocked(context) },
+    private val mobileDataStateProvider: (() -> Boolean?)? = null,
+    private val driverProvider: (() -> AccessibilityActionDriver?)? = null,
+    private val plannerProvider: ((SkillConfig, ImportedModelMeta?) -> LocalPlannerEngine?)? = null,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+) {
+    private data class ActiveTaskState(
+        val id: String = UUID.randomUUID().toString(),
+        val job: Job,
+        val contactId: String,
+        val contactLabel: String,
+        val sourceType: TriggerSourceType,
+        val replyTokenId: String?,
+        val policyRevision: Long,
+        @Volatile var planner: LocalPlannerEngine? = null,
+        @Volatile var revokedByPolicy: Boolean = false,
+        @Volatile var emergencyStopped: Boolean = false,
+        @Volatile var superseded: Boolean = false
+    )
 
-    val database = AegiraDatabase.getInstance(context)
-    val vault = AegiraVaultRepository(database)
-    val contactsRepo = PhoneContactsRepository(context)
-    val modelStore = OfflineModelStore(context)
+    private val appScope = CoroutineScope(SupervisorJob() + defaultDispatcher)
+
+    val vault = AegiraVaultRepository(database, keystoreCipher)
     val gate = Layer1GateProcessor(context, vault)
     val statusCollector = StatusSnapshotCollector(context)
-    val responder = DeterministicResponder(context)
-    val torchController = TorchController(context)
-    val unlockController = EmergencyUnlockController(context, gate.rateLimiter)
-    val executor = GroundedActionExecutor(context, vault, statusCollector, torchController, unlockController)
+    val executor = GroundedActionExecutor(
+        context = context,
+        vault = vault,
+        statusCollector = statusCollector,
+        torchController = torchController,
+        isLockedProvider = isLockedProvider,
+        mobileDataStateProvider = mobileDataStateProvider,
+        driverProvider = driverProvider
+    )
 
     private val _lastError = MutableStateFlow<AegiraError?>(null)
     val lastError: StateFlow<AegiraError?> = _lastError.asStateFlow()
@@ -81,36 +127,115 @@ class AegiraRuntime(private val context: Context) {
     private val _importedModel = MutableStateFlow<ImportedModelMeta?>(modelStore.getImportedModel())
     val importedModel: StateFlow<ImportedModelMeta?> = _importedModel.asStateFlow()
 
+    private val _keystoreStatus = MutableStateFlow(keystoreCipher.inspectKeySecurity())
+    val keystoreStatus: StateFlow<KeystoreSecurityStatus> = _keystoreStatus.asStateFlow()
+
     private val taskLock = Any()
+    private val taskLifecycleMutex = Mutex()
+    private val emergencyStopEpoch = AtomicLong(0L)
 
     @Volatile
     private var started = false
 
     @Volatile
-    private var activeTaskJob: Job? = null
+    private var activeTask: ActiveTaskState? = null
 
     @Volatile
-    private var activePlanner: LocalPlannerEngine? = null
+    private var lastTrackedTask: ActiveTaskState? = null
 
     @Volatile
-    private var lastActiveContactLabel: String = "Manual Stop"
-
-    @Volatile
-    private var lastActiveSourceType: TriggerSourceType = TriggerSourceType.DRY_RUN_TEST
+    private var listenerJob: Job? = null
 
     init {
         AegiraAccessibilityBridge.onEmergencyStopCallback = {
             forceCancelActiveTask()
         }
+        appScope.launch {
+            vault.permissionChanges.collect { change ->
+                try {
+                    val targetToStop: ActiveTaskState? = synchronized(taskLock) {
+                        val current = activeTask ?: return@synchronized null
+                        val matches = when (change) {
+                            is PermissionChangeEvent.ContactRemoved -> change.contactId == current.contactId
+                            is PermissionChangeEvent.ContactUpdated -> change.contactId == current.contactId
+                            PermissionChangeEvent.GlobalConfigUpdated -> true
+                        }
+                        if (matches) {
+                            current.revokedByPolicy = true
+                            activeTask = null
+                            current
+                        } else null
+                    }
+
+                    if (change is PermissionChangeEvent.GlobalConfigUpdated) {
+                        TriggerEventBus.invalidateHandlesUpToSeq(vault.lastPolicyChangeSeq.value)
+                    }
+                    if (targetToStop != null) {
+                        cancelTaskForRevocation(targetToStop)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    android.util.Log.e("AEGIRA_TRACE", "Error processing permission change event", t)
+                }
+            }
+        }
+    }
+
+    fun refreshKeystoreStatus() {
+        _keystoreStatus.value = keystoreCipher.inspectKeySecurity()
+    }
+
+    private suspend fun cancelTaskForRevocation(task: ActiveTaskState) {
+        AegiraAccessibilityBridge.requestRevocationStop()
+        TriggerEventBus.invalidateReplyHandle(task.replyTokenId)
+        val planner = task.planner
+        task.planner = null
+        runCatching { planner?.wipeAndUnload() }
+        // Safe cancelAndJoin outside taskLock with bounded timeout so native close can never deadlock revocation.
+        withTimeoutOrNull(1_500L) {
+            task.job.cancelAndJoin()
+        } ?: task.job.cancel()
+
+        _activeBanner.value = null
+        val revokedErr = AegiraErrors.safetyBlocked("Permissions changed while task was running.")
+        _lastError.value = revokedErr
+        try {
+            vault.logActivity(
+                ActivityEntry(
+                    id = UUID.randomUUID().toString(),
+                    timestampEpochMs = System.currentTimeMillis(),
+                    sourceType = task.sourceType,
+                    contactLabel = task.contactLabel,
+                    planSummary = "Stopped after permission revocation",
+                    stepsCompleted = 0,
+                    totalSteps = 0,
+                    outcome = ActivityOutcome.BLOCKED_SAFETY,
+                    error = revokedErr
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            android.util.Log.e("AEGIRA_TRACE", "Failed to log revocation activity", t)
+        }
     }
 
     fun forceCancelActiveTask() {
-        val job = activeTaskJob
-        activeTaskJob = null
-        val planner = activePlanner
-        activePlanner = null
+        emergencyStopEpoch.incrementAndGet()
+        val current: ActiveTaskState? = synchronized(taskLock) {
+            val existing = activeTask
+            if (existing != null) {
+                existing.emergencyStopped = true
+                activeTask = null
+            }
+            existing
+        }
+        val planner = current?.planner
+        current?.planner = null
         runCatching { planner?.wipeAndUnload() }
-        job?.cancel()
+        TriggerEventBus.invalidateReplyHandle(current?.replyTokenId)
+        current?.job?.cancel()
         _activeBanner.value = null
         val stopErr = AegiraErrors.userEmergencyStop()
         _lastError.value = stopErr
@@ -119,8 +244,8 @@ class AegiraRuntime(private val context: Context) {
                 ActivityEntry(
                     id = UUID.randomUUID().toString(),
                     timestampEpochMs = System.currentTimeMillis(),
-                    sourceType = lastActiveSourceType,
-                    contactLabel = lastActiveContactLabel,
+                    sourceType = current?.sourceType ?: TriggerSourceType.DRY_RUN_TEST,
+                    contactLabel = current?.contactLabel ?: "Manual Stop",
                     planSummary = "Cancelled by Emergency STOP",
                     stepsCompleted = 0,
                     totalSteps = 0,
@@ -134,11 +259,22 @@ class AegiraRuntime(private val context: Context) {
     fun startListening() {
         if (started) return
         started = true
-        appScope.launch {
+        listenerJob = appScope.launch {
             TriggerEventBus.incomingEvents().collect { event ->
                 launchTrackedEvent(event, bypassIdleCheck = false)
             }
         }
+    }
+
+    fun stopListening() {
+        started = false
+        listenerJob?.cancel()
+        listenerJob = null
+    }
+
+    fun shutdown() {
+        stopListening()
+        appScope.cancel()
     }
 
     fun clearLastError() {
@@ -149,7 +285,7 @@ class AegiraRuntime(private val context: Context) {
         _importedModel.value = modelStore.getImportedModel()
     }
 
-    suspend fun runDryRun(senderName: String, message: String, bypassIdleCheck: Boolean = true) {
+    suspend fun runDryRun(senderName: String, message: String, bypassIdleCheck: Boolean = true): Job {
         val event = RawTriggerEvent(
             eventId = "dryrun-${UUID.randomUUID()}",
             packageName = "org.aegira.dryrun",
@@ -159,31 +295,46 @@ class AegiraRuntime(private val context: Context) {
             messageText = message,
             receivedAtMs = System.currentTimeMillis()
         )
-        launchTrackedEvent(event, bypassIdleCheck = bypassIdleCheck)
+        return launchTrackedEvent(event, bypassIdleCheck = bypassIdleCheck)
+    }
+
+    suspend fun resolveDiagnosticSmsRecipient(senderName: String): TrustedContact? {
+        val trimmed = senderName.trim()
+        if (trimmed.isEmpty()) return null
+        return vault.getEnabledContactsWithHashes()
+            .firstOrNull { (c, _) -> c.displayName.equals(trimmed, ignoreCase = true) }
+            ?.first
     }
 
     /**
-     * Explicit 1-tap offline SMS + live GPS status test ONLY to a saved Trusted Contact.
-     * Uses Layer 1 SmsManager directly — works even with ZERO internet / Wi-Fi / mobile data.
+     * Explicit owner-initiated offline diagnostic SMS test ONLY to a confirmed saved Trusted Contact.
+     * Completely separate from automated notification replies; requires visible phone number and confirmation in UI.
      */
-    suspend fun sendTestStatusSmsToTrustedContact(senderName: String) {
-        val contacts = vault.getEnabledContactsWithHashes()
-        val match = contacts.firstOrNull { (c, _) ->
-            c.displayName.equals(senderName.trim(), ignoreCase = true)
-        }?.first
-        if (match == null) {
+    suspend fun sendTestStatusSmsToTrustedContact(senderName: String, confirmedContactId: String? = null) {
+        val match = resolveDiagnosticSmsRecipient(senderName)
+        if (match == null || (confirmedContactId != null && match.id != confirmedContactId)) {
             _lastError.value = AegiraError(
-                code = org.aegira.core.model.AegiraErrorCode.UNTRUSTED_SENDER,
+                code = AegiraErrorCode.UNTRUSTED_SENDER,
                 line1 = "Stopped: Could not send test SMS.",
-                line2 = "Cause: \"$senderName\" is not saved in your Trusted People list."
+                line2 = "Cause: \"$senderName\" is not an active saved contact in Trusted People."
             )
             return
         }
-        val snap = statusCollector.capture(includeLocation = true)
-        val ok = responder.sendReply(
-            replyTokenId = null,
-            fallbackPhoneNumber = match.phoneOrEmail,
-            messageText = snap.toPlainReassuranceText()
+        val targetAddress = match.phoneOrEmail.trim()
+        if (targetAddress.isEmpty() || targetAddress.contains('@')) {
+            _lastError.value = AegiraError(
+                code = AegiraErrorCode.PERMISSION_MISSING,
+                line1 = "Stopped: Diagnostic SMS was not sent.",
+                line2 = "Cause: Contact has no phone number (email addresses cannot receive SMS)."
+            )
+            return
+        }
+        val snap = statusCollector.capture(includeStatus = true, includeLocation = true)
+        val text = snap.toAuthorizedText(includeStatus = true, includeLocation = true)
+            ?: return
+        val ok = responder.sendDiagnosticSms(
+            phoneNumber = match.phoneOrEmail,
+            messageText = text
         )
         if (ok) {
             _lastError.value = null
@@ -193,7 +344,7 @@ class AegiraRuntime(private val context: Context) {
                     timestampEpochMs = System.currentTimeMillis(),
                     sourceType = TriggerSourceType.NOTIFICATION_SMS,
                     contactLabel = match.displayName,
-                    planSummary = "Sent offline SMS status + location test",
+                    planSummary = "Sent owner diagnostic SMS (status + location)",
                     stepsCompleted = 1,
                     totalSteps = 1,
                     outcome = ActivityOutcome.SUCCEEDED,
@@ -202,24 +353,16 @@ class AegiraRuntime(private val context: Context) {
             )
         } else {
             _lastError.value = AegiraError(
-                code = org.aegira.core.model.AegiraErrorCode.PERMISSION_MISSING,
-                line1 = "Stopped: Test SMS was not sent.",
-                line2 = "Cause: SMS permission may be off, or no valid SIM/phone number was available."
+                code = AegiraErrorCode.PERMISSION_MISSING,
+                line1 = "Stopped: Diagnostic SMS was not sent.",
+                line2 = "Cause: SMS permission may be off, email address cannot receive SMS, or SIM unavailable."
             )
-        }
-    }
-
-    private fun launchTrackedEvent(event: RawTriggerEvent, bypassIdleCheck: Boolean) {
-        // Evaluate Layer 1 FIRST without cancelling any active trusted task!
-        // Prevents WhatsApp summary/duplicate or unrelated notifications from killing running jobs.
-        appScope.launch {
-            processEvent(event, bypassIdleCheck = bypassIdleCheck)
         }
     }
 
     suspend fun suggestAnchorBoxOffline(screenshotFile: File, role: AnchorRole): Result<NormalizedBox> {
         val meta = modelStore.getImportedModel()
-        val engine: LocalPlannerEngine = if (meta != null) {
+        val engine: LocalPlannerEngine = plannerProvider?.invoke(vault.getSkillConfig(), meta) ?: if (meta != null) {
             LiteRtLmPlannerEngine(meta.absolutePath)
         } else {
             DeterministicMockPlanner()
@@ -231,15 +374,22 @@ class AegiraRuntime(private val context: Context) {
         }
     }
 
-    private suspend fun processEvent(event: RawTriggerEvent, bypassIdleCheck: Boolean) {
+    fun launchTrackedEvent(event: RawTriggerEvent, bypassIdleCheck: Boolean): Job =
+        appScope.launch {
+            processEvent(event, bypassIdleCheck = bypassIdleCheck)
+        }
+
+    internal suspend fun processEvent(event: RawTriggerEvent, bypassIdleCheck: Boolean) {
         android.util.Log.i("AEGIRA_TRACE", "processEvent source=${event.sourceType} bypassIdle=$bypassIdleCheck")
-        when (val decision = gate.evaluate(event, bypassIdleCheck = bypassIdleCheck)) {
+        val lockedNow = isLockedProvider()
+        when (val decision = gate.evaluate(event, bypassIdleCheck = bypassIdleCheck, isLockedOverride = lockedNow)) {
             is GateDecision.SilentDrop -> {
                 android.util.Log.w("AEGIRA_TRACE", "Gate returned SilentDrop reason=${decision.reason}")
+                TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
                 if (event.sourceType == TriggerSourceType.DRY_RUN_TEST) {
                     _activeBanner.value = null
                     _lastError.value = AegiraError(
-                        code = org.aegira.core.model.AegiraErrorCode.UNTRUSTED_SENDER,
+                        code = AegiraErrorCode.UNTRUSTED_SENDER,
                         line1 = "Skipped: Safe test did not trigger.",
                         line2 = "Cause: Sender must match People tab and message must start with \"Hey AEGIRA\" (plus code word for email)."
                     )
@@ -248,11 +398,13 @@ class AegiraRuntime(private val context: Context) {
 
             is GateDecision.Rejected -> {
                 android.util.Log.w("AEGIRA_TRACE", "Gate returned Rejected code=${decision.error.code}")
-                if (event.sourceType == TriggerSourceType.DRY_RUN_TEST || activeTaskJob?.isActive != true) {
+                TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
+                val hasActiveTask = synchronized(taskLock) { activeTask?.job?.isActive == true }
+                if (event.sourceType == TriggerSourceType.DRY_RUN_TEST || !hasActiveTask) {
                     _lastError.value = decision.error
                     _activeBanner.value = null
                 }
-                if (decision.error.code != org.aegira.core.model.AegiraErrorCode.USER_ACTIVE_SKIPPED) {
+                if (decision.error.code != AegiraErrorCode.USER_ACTIVE_SKIPPED) {
                     vault.logActivity(
                         ActivityEntry(
                             id = UUID.randomUUID().toString(),
@@ -270,36 +422,157 @@ class AegiraRuntime(private val context: Context) {
             }
 
             is GateDecision.Passed -> {
-                synchronized(taskLock) {
-                    activeTaskJob?.cancel()
-                    lastActiveSourceType = event.sourceType
-                    lastActiveContactLabel = decision.contact.displayName
-                    val job = appScope.launch {
+                val entryStopEpoch = emergencyStopEpoch.get()
+                val launchedState: ActiveTaskState? = taskLifecycleMutex.withLock {
+                    val previousTask: ActiveTaskState? = synchronized(taskLock) {
+                        val existing = activeTask ?: lastTrackedTask
+                        if (existing != null) {
+                            if (!existing.revokedByPolicy && !existing.emergencyStopped) {
+                                existing.superseded = true
+                            }
+                            if (activeTask?.id == existing.id) {
+                                activeTask = null
+                            }
+                        }
+                        existing
+                    }
+                    if (previousTask != null) {
+                        TriggerEventBus.invalidateReplyHandle(previousTask.replyTokenId)
+                        runCatching { previousTask.planner?.wipeAndUnload() }
+                        withTimeoutOrNull(1_000L) {
+                            previousTask.job.cancelAndJoin()
+                        } ?: previousTask.job.cancel()
+                    }
+
+                    if (emergencyStopEpoch.get() != entryStopEpoch) {
+                        TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                        return@withLock null
+                    }
+
+                    // Authoritative check after queuing/drain: never launch execution if policyRevision drifted.
+                    val preLaunchAuth = vault.resolveLiveAuthorization(
+                        contactId = decision.contact.id,
+                        isDeviceLocked = isLockedProvider(),
+                        emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+                        expectedCodeWordHash = decision.codeWordHashSnapshot,
+                        enforceCodeWordSnapshot = true,
+                        expectedPolicyRevision = decision.policyRevision
+                    )
+                    if (preLaunchAuth == null) {
+                        AegiraAccessibilityBridge.requestRevocationStop()
+                        TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                        val staleErr = AegiraErrors.safetyBlocked("Authorization changed before task started.")
+                        _activeBanner.value = null
+                        _lastError.value = staleErr
+                        vault.logActivity(
+                            ActivityEntry(
+                                id = UUID.randomUUID().toString(),
+                                timestampEpochMs = System.currentTimeMillis(),
+                                sourceType = event.sourceType,
+                                contactLabel = decision.contact.displayName,
+                                planSummary = "Blocked due to policy revision change",
+                                stepsCompleted = 0,
+                                totalSteps = 0,
+                                outcome = ActivityOutcome.BLOCKED_SAFETY,
+                                error = staleErr
+                            )
+                        )
+                        return@withLock null
+                    }
+
+                    val taskRef = arrayOfNulls<ActiveTaskState>(1)
+                    val job = appScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                        val state = taskRef[0]!!
                         try {
-                            executePassedDecision(event, decision)
-                        } catch (_: CancellationException) {
-                            runCatching { activePlanner?.wipeAndUnload() }
-                            activePlanner = null
-                            decision.ephemeralPin?.close()
+                            executePassedDecision(event, decision, state)
+                        } catch (ce: CancellationException) {
+                            TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                            runCatching { state.planner?.wipeAndUnload() }
+                            state.planner = null
                             _activeBanner.value = null
+                            throw ce
+                        } catch (_: Throwable) {
+                            TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                            runCatching { state.planner?.wipeAndUnload() }
+                            state.planner = null
+                            _activeBanner.value = null
+                            val err = AegiraError(
+                                code = AegiraErrorCode.INTERNAL_ERROR,
+                                line1 = "Stopped: Unexpected runtime error.",
+                                line2 = "Cause: Execution halted safely without sending external replies."
+                            )
+                            _lastError.value = err
+                            vault.logActivity(
+                                ActivityEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    timestampEpochMs = System.currentTimeMillis(),
+                                    sourceType = event.sourceType,
+                                    contactLabel = decision.contact.displayName,
+                                    planSummary = "Stopped due to unexpected error",
+                                    stepsCompleted = 0,
+                                    totalSteps = 0,
+                                    outcome = ActivityOutcome.STOPPED_ERROR,
+                                    error = err
+                                )
+                            )
                         } finally {
                             synchronized(taskLock) {
-                                if (activeTaskJob === kotlin.coroutines.coroutineContext[Job]) {
-                                    activeTaskJob = null
+                                if (activeTask?.id == state.id) {
+                                    activeTask = null
+                                }
+                                if (lastTrackedTask?.id == state.id) {
+                                    lastTrackedTask = null
                                 }
                             }
                         }
                     }
-                    activeTaskJob = job
+                    val newState = ActiveTaskState(
+                        job = job,
+                        contactId = decision.contact.id,
+                        contactLabel = decision.contact.displayName,
+                        sourceType = event.sourceType,
+                        replyTokenId = decision.replyTokenId,
+                        policyRevision = decision.policyRevision
+                    )
+                    taskRef[0] = newState
+                    if (emergencyStopEpoch.get() != entryStopEpoch) {
+                        TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                        job.cancel()
+                        return@withLock null
+                    }
+                    AegiraAccessibilityBridge.clearEmergencyStop()
+                    synchronized(taskLock) {
+                        activeTask = newState
+                        lastTrackedTask = newState
+                    }
+                    job.start()
+                    newState
                 }
+                launchedState?.job?.join()
             }
         }
     }
 
     private suspend fun executePassedDecision(
         event: RawTriggerEvent,
-        decision: GateDecision.Passed
+        decision: GateDecision.Passed,
+        taskState: ActiveTaskState
     ) {
+        fun isTaskInvalidated(): Boolean =
+            taskState.revokedByPolicy ||
+                taskState.emergencyStopped ||
+                taskState.superseded ||
+                AegiraAccessibilityBridge.isStopOrRevoked() ||
+                vault.policyRevision.value != decision.policyRevision
+
+        if (isTaskInvalidated()) {
+            if (taskState.revokedByPolicy || vault.policyRevision.value != decision.policyRevision) {
+                AegiraAccessibilityBridge.requestRevocationStop()
+            }
+            TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+            return
+        }
+
         val config = vault.getSkillConfig()
         val imported = modelStore.getImportedModel()
         android.util.Log.i(
@@ -312,25 +585,41 @@ class AegiraRuntime(private val context: Context) {
             "Planning request from ${decision.contact.displayName}…"
         }
 
-        val planner: LocalPlannerEngine = when {
+        val planner: LocalPlannerEngine = plannerProvider?.invoke(config, imported) ?: when {
             imported != null -> LiteRtLmPlannerEngine(imported.absolutePath)
             config.useMockPlannerUntilModelImported -> DeterministicMockPlanner()
             else -> {
-                decision.ephemeralPin?.close()
                 val err = AegiraErrors.modelNotLoaded()
                 _lastError.value = err
                 _activeBanner.value = null
+                dispatchFailureIfPermitted(event, decision, taskState, err)
                 return
             }
         }
 
-        activePlanner = planner
+        taskState.planner = planner
+        if (isTaskInvalidated()) {
+            planner.wipeAndUnload()
+            if (taskState.planner === planner) taskState.planner = null
+            if (taskState.revokedByPolicy || vault.policyRevision.value != decision.policyRevision) {
+                AegiraAccessibilityBridge.requestRevocationStop()
+            }
+            TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+            return
+        }
         val planResult = planner.plan(decision.envelope)
 
         val plan = planResult.getOrElse { throwable ->
             planner.wipeAndUnload()
-            if (activePlanner === planner) activePlanner = null
-            decision.ephemeralPin?.close()
+            if (taskState.planner === planner) taskState.planner = null
+            if (throwable is CancellationException) throw throwable
+            if (isTaskInvalidated()) {
+                if (taskState.revokedByPolicy || vault.policyRevision.value != decision.policyRevision) {
+                    AegiraAccessibilityBridge.requestRevocationStop()
+                }
+                TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                return
+            }
             val err = (throwable as? PlanValidationException)?.aegiraError
                 ?: AegiraErrors.modelParseFailed()
             _lastError.value = err
@@ -348,16 +637,16 @@ class AegiraRuntime(private val context: Context) {
                     error = err
                 )
             )
+            dispatchFailureIfPermitted(event, decision, taskState, err)
             return
         }
 
-        // Deterministic safety guardrail: if the AI ever literally emitted "me"/"myself"/"back"
-        // as targetQuery for CALL_CONTACT/SEARCH_CONTACT, resolve it to the requester's own contact name!
+        // Resolve self-referential "me"/"myself"/"back" call targets to requester's verified displayName.
         var redirectedSelfCall = false
         val resolvedSteps = plan.steps.map { step ->
             val q = step.targetQuery?.trim()?.lowercase().orEmpty()
-            if ((step.type == org.aegira.core.model.ActionType.CALL_CONTACT ||
-                    step.type == org.aegira.core.model.ActionType.SEARCH_CONTACT) &&
+            if ((step.type == ActionType.CALL_CONTACT ||
+                    step.type == ActionType.SEARCH_CONTACT) &&
                 q in setOf("me", "myself", "back", "us", "sender", "requester", "this number")
             ) {
                 redirectedSelfCall = true
@@ -374,61 +663,197 @@ class AegiraRuntime(private val context: Context) {
         }
         val safePlan = plan.copy(summary = cleanSummary, steps = resolvedSteps)
 
+        // Pre-execution live re-authorization check against persisted vault state & authoritative policyRevision.
+        val livePreAuth = if (isTaskInvalidated()) null else vault.resolveLiveAuthorization(
+            contactId = decision.contact.id,
+            isDeviceLocked = isLockedProvider(),
+            emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+            expectedCodeWordHash = decision.codeWordHashSnapshot,
+            enforceCodeWordSnapshot = true,
+            expectedPolicyRevision = decision.policyRevision
+        )
+        val preValidationErr = if (livePreAuth == null) {
+            AegiraErrors.safetyBlocked("Authorization was revoked before execution started.")
+        } else {
+            PermissionPolicy.validatePlanSteps(
+                steps = safePlan.steps,
+                allowedActions = livePreAuth.authorization.allowedActions,
+                isDeviceLocked = livePreAuth.authorization.isDeviceLocked
+            )
+        }
+        if (preValidationErr != null || livePreAuth == null) {
+            planner.wipeAndUnload()
+            if (taskState.planner === planner) taskState.planner = null
+            if (livePreAuth == null || vault.policyRevision.value != decision.policyRevision) {
+                AegiraAccessibilityBridge.requestRevocationStop()
+            }
+            TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+            val err = preValidationErr ?: AegiraErrors.safetyBlocked("Authorization was revoked before execution started.")
+            _lastError.value = err
+            _activeBanner.value = null
+            vault.logActivity(
+                ActivityEntry(
+                    id = UUID.randomUUID().toString(),
+                    timestampEpochMs = System.currentTimeMillis(),
+                    sourceType = event.sourceType,
+                    contactLabel = decision.contact.displayName,
+                    planSummary = "Blocked after permission check",
+                    stepsCompleted = 0,
+                    totalSteps = 0,
+                    outcome = ActivityOutcome.BLOCKED_SAFETY,
+                    error = err
+                )
+            )
+            return
+        }
+
         // Keep planner warm ONLY if this plan uses multi-step NAVIGATE_PHONE; otherwise wipe immediately!
-        val needsWarmNav = safePlan.steps.any { it.type == org.aegira.core.model.ActionType.NAVIGATE_PHONE }
+        val needsWarmNav = safePlan.steps.any { it.type == ActionType.NAVIGATE_PHONE }
         if (!needsWarmNav) {
             planner.wipeAndUnload()
-            if (activePlanner === planner) activePlanner = null
+            if (taskState.planner === planner) taskState.planner = null
         }
 
         _activeBanner.value = "Running: ${safePlan.summary}"
-        val unlockAllowed = config.emergencyUnlockEnabled && decision.contact.canRequestEmergencyUnlock
         val result = try {
             executor.executePlan(
                 plan = safePlan,
                 sourceType = event.sourceType,
+                contactId = decision.contact.id,
                 contactLabel = decision.contact.displayName,
-                ephemeralPin = decision.ephemeralPin,
-                unlockAllowed = unlockAllowed,
+                initialAllowedActions = livePreAuth.authorization.allowedActions,
+                emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+                expectedCodeWordHash = decision.codeWordHashSnapshot,
+                expectedPolicyRevision = decision.policyRevision,
                 navStepDecider = if (needsWarmNav) {
                     { goal, pkg, screen, idx -> planner.decideNextNavStep(goal, pkg, screen, idx) }
                 } else null
             )
         } finally {
-            // Amnesiac AI guarantee: wipe & unload engine immediately after task finishes or aborts!
             planner.wipeAndUnload()
-            if (activePlanner === planner) activePlanner = null
+            if (taskState.planner === planner) taskState.planner = null
+            _activeBanner.value = null
         }
-        _activeBanner.value = null
+
+        if (isTaskInvalidated()) {
+            if (taskState.revokedByPolicy || vault.policyRevision.value != decision.policyRevision) {
+                AegiraAccessibilityBridge.requestRevocationStop()
+            }
+            TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+            return
+        }
+
+        val livePostAuth = vault.resolveLiveAuthorization(
+            contactId = decision.contact.id,
+            isDeviceLocked = isLockedProvider(),
+            emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+            expectedCodeWordHash = decision.codeWordHashSnapshot,
+            enforceCodeWordSnapshot = true,
+            expectedPolicyRevision = decision.policyRevision
+        )
 
         when (result) {
             is ExecutionResult.Success -> {
                 _lastError.value = null
-                result.statusSnapshot?.let { snap ->
-                    if (event.sourceType != TriggerSourceType.DRY_RUN_TEST) {
-                        responder.sendReply(
-                            replyTokenId = decision.replyTokenId,
-                            fallbackPhoneNumber = decision.contact.phoneOrEmail,
-                            messageText = snap.toPlainReassuranceText()
-                        )
-                    }
+                val snap = result.statusSnapshot
+                if (snap == null || event.sourceType == TriggerSourceType.DRY_RUN_TEST || livePostAuth == null) {
+                    TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                    return
                 }
+
+                val requestedStatus = safePlan.steps.any { it.type == ActionType.GET_STATUS_SNAPSHOT }
+                val requestedLocation = safePlan.steps.any { it.type == ActionType.SHARE_LOCATION_TO_REQUESTER }
+                val allowed = livePostAuth.authorization.allowedActions
+                val includeStatus = requestedStatus && (ActionType.GET_STATUS_SNAPSHOT in allowed)
+                val includeLocation = requestedLocation && (ActionType.SHARE_LOCATION_TO_REQUESTER in allowed)
+                val replyText = snap.toAuthorizedText(includeStatus = includeStatus, includeLocation = includeLocation)
+
+                if (replyText == null) {
+                    TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+                    return
+                }
+
+                responder.sendAuthorizedReply(
+                    sourceType = event.sourceType,
+                    replyTokenId = decision.replyTokenId,
+                    fallbackPhoneNumber = livePostAuth.contact.phoneOrEmail,
+                    messageText = replyText,
+                    isGroupConversation = event.isGroupConversation,
+                    senderIdentityVerified = decision.senderIdentityVerified,
+                    liveAuthCheck = {
+                        if (isTaskInvalidated()) {
+                            null
+                        } else {
+                            vault.resolveLiveAuthorization(
+                                contactId = decision.contact.id,
+                                isDeviceLocked = isLockedProvider(),
+                                emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+                                expectedCodeWordHash = decision.codeWordHashSnapshot,
+                                enforceCodeWordSnapshot = true,
+                                expectedPolicyRevision = decision.policyRevision
+                            )?.authorization
+                        }
+                    },
+                    failureError = null
+                )
             }
 
             is ExecutionResult.Stopped -> {
                 _lastError.value = result.error
-                // Even when a touch step (like PIN unlock / Mobile Data) is OS-blocked,
-                // still send a reassuring status reply to the trusted contact when allowed!
-                if (config.statusAndLocationEnabled && event.sourceType != TriggerSourceType.DRY_RUN_TEST) {
-                    val fallbackSnap = result.statusSnapshot ?: statusCollector.capture(includeLocation = true)
-                    responder.sendReply(
-                        replyTokenId = decision.replyTokenId,
-                        fallbackPhoneNumber = decision.contact.phoneOrEmail,
-                        messageText = "${fallbackSnap.toPlainReassuranceText()} | Note: ${result.error.line1}"
-                    )
-                }
+                dispatchFailureIfPermitted(event, decision, taskState, result.error)
             }
         }
+    }
+
+    private suspend fun dispatchFailureIfPermitted(
+        event: RawTriggerEvent,
+        decision: GateDecision.Passed,
+        taskState: ActiveTaskState,
+        error: AegiraError
+    ) {
+        val revokedOrCancelled =
+            taskState.revokedByPolicy ||
+                taskState.emergencyStopped ||
+                taskState.superseded ||
+                AegiraAccessibilityBridge.isStopOrRevoked() ||
+                vault.policyRevision.value != decision.policyRevision ||
+                error.code == AegiraErrorCode.USER_EMERGENCY_STOP ||
+                error.code == AegiraErrorCode.SAFETY_POLICY_BLOCKED
+
+        if (revokedOrCancelled || event.sourceType == TriggerSourceType.DRY_RUN_TEST) {
+            TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
+            return
+        }
+
+        // Failure containment: NEVER capture or attach phone status/location to any failure response.
+        responder.sendAuthorizedReply(
+            sourceType = event.sourceType,
+            replyTokenId = decision.replyTokenId,
+            fallbackPhoneNumber = decision.contact.phoneOrEmail,
+            messageText = AegiraErrors.safeFailureReplyText(error),
+            isGroupConversation = event.isGroupConversation,
+            senderIdentityVerified = decision.senderIdentityVerified,
+            liveAuthCheck = {
+                if (taskState.revokedByPolicy ||
+                    taskState.emergencyStopped ||
+                    taskState.superseded ||
+                    AegiraAccessibilityBridge.isStopOrRevoked() ||
+                    vault.policyRevision.value != decision.policyRevision
+                ) {
+                    null
+                } else {
+                    vault.resolveLiveAuthorization(
+                        contactId = decision.contact.id,
+                        isDeviceLocked = isLockedProvider(),
+                        emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+                        expectedCodeWordHash = decision.codeWordHashSnapshot,
+                        enforceCodeWordSnapshot = true,
+                        expectedPolicyRevision = decision.policyRevision
+                    )?.authorization
+                }
+            },
+            failureError = error
+        )
     }
 
     fun hasContactsPermission(): Boolean =

@@ -1,13 +1,18 @@
 package org.aegira.layer2.brain
 
+import kotlinx.coroutines.launch
 import org.aegira.core.model.ActionType
 import org.aegira.core.model.AegiraErrorCode
+import org.aegira.core.model.AnchorRole
 import org.aegira.core.model.CommandEnvelope
+import org.aegira.core.model.NavOp
 import org.aegira.core.model.PlannerSource
 import org.aegira.core.model.TriggerSourceType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class PlanJsonParserTest {
 
@@ -16,8 +21,12 @@ class PlanJsonParserTest {
         sourceType = TriggerSourceType.NOTIFICATION_SMS,
         trustedContactId = "mom",
         sanitizedCommand = "turn on flashlight",
-        allowedActions = setOf(ActionType.TOGGLE_FLASHLIGHT, ActionType.GET_STATUS_SNAPSHOT, ActionType.ABORT),
-        hasEphemeralUnlockToken = false,
+        allowedActions = setOf(
+            ActionType.TOGGLE_FLASHLIGHT,
+            ActionType.GET_STATUS_SNAPSHOT,
+            ActionType.VERIFY_STATE,
+            ActionType.ABORT
+        ),
         isPhoneCurrentlyLocked = true,
         timestampEpochMs = 1000L
     )
@@ -39,13 +48,30 @@ class PlanJsonParserTest {
     }
 
     @Test
-    fun rejectsDisallowedActionInjectedByPrompt() {
+    fun rejectsUnknownProgrammaticUnlockAction() {
         val raw = """
             {
               "summary": "Unlock",
               "confidence": 0.95,
               "steps": [
                 {"index": 0, "type": "REQUEST_EMERGENCY_UNLOCK", "label": "Unlock phone"}
+              ]
+            }
+        """.trimIndent()
+        val res = PlanJsonParser.parseAndValidate(raw, sampleEnvelope(), PlannerSource.GEMMA_4_E2B_LITERTLM)
+        assertTrue(res.isFailure)
+        val err = (res.exceptionOrNull() as PlanValidationException).aegiraError
+        assertEquals(AegiraErrorCode.MODEL_PARSE_FAILED, err.code)
+    }
+
+    @Test
+    fun rejectsDisallowedActionInjectedByPrompt() {
+        val raw = """
+            {
+              "summary": "Mobile data",
+              "confidence": 0.95,
+              "steps": [
+                {"index": 0, "type": "TOGGLE_MOBILE_DATA", "label": "Turn on mobile data"}
               ]
             }
         """.trimIndent()
@@ -90,6 +116,38 @@ class PlanJsonParserTest {
     }
 
     @Test
+    fun enforcesVerifyStateInheritanceAcrossOperations() {
+        // Allowed: VERIFY_STATE following authorized TOGGLE_FLASHLIGHT (no mobile data needed)
+        val validVerifyRaw = """
+            {
+              "summary": "Flash and verify",
+              "confidence": 0.95,
+              "steps": [
+                {"index": 0, "type": "TOGGLE_FLASHLIGHT", "label": "Flashlight ON", "desiredState": "ON"},
+                {"index": 1, "type": "VERIFY_STATE", "label": "Confirm torch"}
+              ]
+            }
+        """.trimIndent()
+        assertTrue(
+            PlanJsonParser.parseAndValidate(validVerifyRaw, sampleEnvelope(), PlannerSource.GEMMA_4_E2B_LITERTLM).isSuccess
+        )
+
+        // Rejected: standalone VERIFY_STATE with no parent operation
+        val standaloneVerifyRaw = """
+            {
+              "summary": "Standalone verify",
+              "confidence": 0.95,
+              "steps": [
+                {"index": 0, "type": "VERIFY_STATE", "label": "Verify"}
+              ]
+            }
+        """.trimIndent()
+        assertTrue(
+            PlanJsonParser.parseAndValidate(standaloneVerifyRaw, sampleEnvelope(), PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure
+        )
+    }
+
+    @Test
     fun mockPlannerUnderstandsBrokenEnglishShortcutsAndEmojis() = kotlinx.coroutines.runBlocking {
         val planner = DeterministicMockPlanner()
         val env = CommandEnvelope(
@@ -102,7 +160,6 @@ class PlanJsonParserTest {
                 ActionType.SHARE_LOCATION_TO_REQUESTER,
                 ActionType.ABORT
             ),
-            hasEphemeralUnlockToken = false,
             isPhoneCurrentlyLocked = true,
             timestampEpochMs = 1000L
         )
@@ -112,25 +169,22 @@ class PlanJsonParserTest {
     }
 
     @Test
-    fun mockPlannerRespectsNaturalLanguageScopeNote() = kotlinx.coroutines.runBlocking {
+    fun mockPlannerEnforcesAllowedActionsWithoutNoteAuthority() = kotlinx.coroutines.runBlocking {
         val planner = DeterministicMockPlanner()
         val brotherEnv = CommandEnvelope(
             requestId = "req-brother",
             sourceType = TriggerSourceType.NOTIFICATION_SMS,
             trustedContactId = "bro",
             sanitizedCommand = "turn on flashlight",
-            contactScopeNote = "can ask to make calls",
-            allowedActions = setOf(ActionType.TOGGLE_FLASHLIGHT, ActionType.SHARE_LOCATION_TO_REQUESTER, ActionType.ABORT),
-            hasEphemeralUnlockToken = false,
+            allowedActions = setOf(ActionType.SHARE_LOCATION_TO_REQUESTER, ActionType.ABORT),
             isPhoneCurrentlyLocked = true,
             timestampEpochMs = 1000L
         )
         val blocked = planner.plan(brotherEnv)
         assertTrue(blocked.isFailure)
         assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, (blocked.exceptionOrNull() as PlanValidationException).aegiraError.code)
-
-        val motherEnv = brotherEnv.copy(requestId = "req-mom", contactScopeNote = "")
-        assertTrue(planner.plan(motherEnv).isSuccess)
+        assertFalse(AegiraSystemPrompt.PLANNER_PROMPT.contains("REQUEST_EMERGENCY_UNLOCK"))
+        assertFalse(AegiraSystemPrompt.PLANNER_PROMPT.contains("scope note", ignoreCase = true))
     }
 
     @Test
@@ -146,9 +200,7 @@ class PlanJsonParserTest {
             sourceType = TriggerSourceType.DRY_RUN_TEST,
             trustedContactId = "bro",
             sanitizedCommand = "call brother pls",
-            contactScopeNote = "can ask to make calls",
             allowedActions = setOf(ActionType.CALL_CONTACT, ActionType.SEARCH_CONTACT, ActionType.ABORT),
-            hasEphemeralUnlockToken = false,
             isPhoneCurrentlyLocked = false,
             timestampEpochMs = 1000L
         )
@@ -166,14 +218,93 @@ class PlanJsonParserTest {
             trustedContactId = "amma-id",
             requesterName = "AMMA",
             sanitizedCommand = "call me back pls",
-            contactScopeNote = "",
             allowedActions = setOf(ActionType.CALL_CONTACT, ActionType.SEARCH_CONTACT, ActionType.ABORT),
-            hasEphemeralUnlockToken = false,
             isPhoneCurrentlyLocked = false,
             timestampEpochMs = 1000L
         )
         val plan = planner.plan(env).getOrThrow()
         assertEquals(ActionType.CALL_CONTACT, plan.steps.first().type)
         assertEquals("AMMA", plan.steps.first().targetQuery)
+    }
+
+    @Test
+    fun rejectsMalformedOutOfBoundsAmbiguousStaleAndLockPadAnchors() = kotlinx.coroutines.runBlocking {
+        // 1. DeterministicMockPlanner rejects LOCK_PAD_CONTAINER
+        val tmpFile = File.createTempFile("aegira_screen_", ".png")
+        try {
+            val mockRes = DeterministicMockPlanner().suggestAnchorBox(tmpFile, AnchorRole.LOCK_PAD_CONTAINER)
+            assertTrue(mockRes.isFailure)
+            assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, (mockRes.exceptionOrNull() as PlanValidationException).aegiraError.code)
+
+            // 2. LiteRtLmPlannerEngine rejects LOCK_PAD_CONTAINER immediately
+            val engineRes = LiteRtLmPlannerEngine(tmpFile.absolutePath).suggestAnchorBox(tmpFile, AnchorRole.LOCK_PAD_CONTAINER)
+            assertTrue(engineRes.isFailure)
+            assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, (engineRes.exceptionOrNull() as PlanValidationException).aegiraError.code)
+        } finally {
+            tmpFile.delete()
+        }
+
+        // 3. parseAnchorBox rejects out-of-bounds (no clamping!), low confidence, prohibited keypad labels, and LOCK_PAD_CONTAINER
+        val outOfBounds = """{"xPct": 1.8, "yPct": 0.5, "wPct": 0.2, "hPct": 0.1, "confidence": 0.9, "suggestedLabel": "Mobile Data"}"""
+        assertTrue(PlanJsonParser.parseAnchorBox(outOfBounds, AnchorRole.MOBILE_DATA_TILE).isFailure)
+
+        val overflowEdge = """{"xPct": 0.95, "yPct": 0.5, "wPct": 0.4, "hPct": 0.1, "confidence": 0.9, "suggestedLabel": "Mobile Data"}"""
+        assertTrue(PlanJsonParser.parseAnchorBox(overflowEdge, AnchorRole.MOBILE_DATA_TILE).isFailure)
+
+        val lowConfidence = """{"xPct": 0.5, "yPct": 0.5, "wPct": 0.2, "hPct": 0.1, "confidence": 0.15, "suggestedLabel": "Mobile Data"}"""
+        assertTrue(PlanJsonParser.parseAnchorBox(lowConfidence, AnchorRole.MOBILE_DATA_TILE).isFailure)
+
+        val keypadLabel = """{"xPct": 0.5, "yPct": 0.7, "wPct": 0.2, "hPct": 0.1, "confidence": 0.95, "suggestedLabel": "PIN keypad"}"""
+        assertTrue(PlanJsonParser.parseAnchorBox(keypadLabel, AnchorRole.MOBILE_DATA_TILE).isFailure)
+
+        val validBox = """{"xPct": 0.3, "yPct": 0.3, "wPct": 0.2, "hPct": 0.1, "confidence": 0.9, "suggestedLabel": "Mobile Data"}"""
+        assertTrue(PlanJsonParser.parseAnchorBox(validBox, AnchorRole.MOBILE_DATA_TILE).isSuccess)
+        assertTrue(PlanJsonParser.parseAnchorBox(validBox, AnchorRole.LOCK_PAD_CONTAINER).isFailure)
+
+        // 4. Plan validator rejects malformed anchorRole strings, inconsistent step anchors, ambiguous null TAP_ANCHOR, stale unavailable anchors, and blocked target packages
+        val dataEnv = sampleEnvelope().copy(
+            allowedActions = setOf(ActionType.TOGGLE_MOBILE_DATA, ActionType.TAP_ANCHOR, ActionType.OPEN_QUICK_SETTINGS, ActionType.TOGGLE_FLASHLIGHT, ActionType.VERIFY_STATE, ActionType.ABORT),
+            availableAnchorRoles = setOf(AnchorRole.QUICK_SETTINGS_HANDLE),
+            isPhoneCurrentlyLocked = false
+        )
+        val malformedRolePlan = """{"summary":"Test","confidence":0.9,"steps":[{"index":0,"type":"TAP_ANCHOR","label":"Tap","anchorRole":"SECRET_KEYPAD"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(malformedRolePlan, dataEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val ambiguousTapAnchor = """{"summary":"Test","confidence":0.9,"steps":[{"index":0,"type":"TAP_ANCHOR","label":"Tap"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(ambiguousTapAnchor, dataEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val inconsistentAnchor = """{"summary":"Test","confidence":0.9,"steps":[{"index":0,"type":"TOGGLE_FLASHLIGHT","label":"Torch","anchorRole":"MOBILE_DATA_TILE"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(inconsistentAnchor, dataEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val staleTapAnchor = """{"summary":"Test","confidence":0.9,"steps":[{"index":0,"type":"TAP_ANCHOR","label":"Tap data","anchorRole":"MOBILE_DATA_TILE"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(staleTapAnchor, dataEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val blockedPkgPlan = """{"summary":"Open bank","confidence":0.9,"steps":[{"index":0,"type":"OPEN_APP","label":"Open","expectedPackage":"com.google.android.apps.nbu.paisa.user"}]}"""
+        val openEnv = dataEnv.copy(allowedActions = setOf(ActionType.OPEN_APP, ActionType.ABORT))
+        assertTrue(PlanJsonParser.parseAndValidate(blockedPkgPlan, openEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // 5. parseNavDecision rejects invalid TYPE/TAP/blocked text
+        assertTrue(PlanJsonParser.parseNavDecision("""{"op":"TYPE","id":0,"text":"otp"}""").isFailure)
+        assertTrue(PlanJsonParser.parseNavDecision("""{"op":"TAP","id":-1}""").isFailure)
+        assertEquals(NavOp.DONE, PlanJsonParser.parseNavDecision("""{"op":"DONE"}""").getOrThrow().op)
+    }
+
+    @Test
+    fun cancelledPlannerCoroutineDoesNotSwallowCancellationOrDeadlock() = kotlinx.coroutines.runBlocking {
+        val modelFile = File.createTempFile("aegira_dummy_model_", ".litertlm")
+        try {
+            val engine = LiteRtLmPlannerEngine(modelFile.absolutePath)
+            val job = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                val cancelledJob = kotlinx.coroutines.Job().apply { cancel() }
+                kotlinx.coroutines.withContext(cancelledJob) {
+                    engine.plan(sampleEnvelope())
+                }
+            }
+            engine.wipeAndUnload()
+            job.join()
+            assertTrue(job.isCancelled)
+        } finally {
+            modelFile.delete()
+        }
     }
 }

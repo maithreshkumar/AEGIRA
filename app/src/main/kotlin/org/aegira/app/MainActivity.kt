@@ -58,8 +58,10 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SignalCellularAlt
+import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -112,10 +114,10 @@ import org.aegira.core.design.LocalAegiraColors
 import org.aegira.core.design.SectionCard
 import org.aegira.core.design.ShieldStatusHero
 import org.aegira.core.design.TwoLineErrorCard
-import org.aegira.core.model.ActionType
 import org.aegira.core.model.ActivityEntry
 import org.aegira.core.model.ActivityOutcome
 import org.aegira.core.model.AnchorRole
+import org.aegira.core.model.ContactCapability
 import org.aegira.core.model.IconAnchor
 import org.aegira.core.model.PhoneContact
 import org.aegira.core.model.SkillConfig
@@ -164,6 +166,8 @@ private fun AegiraRootScreen(runtime: AegiraRuntime, config: SkillConfig) {
     val lastError by runtime.lastError.collectAsState()
     val activeBanner by runtime.activeBanner.collectAsState()
     val importedModel by runtime.importedModel.collectAsState()
+    val keystoreStatus by runtime.keystoreStatus.collectAsState()
+    val cipherWarning by runtime.vault.cipherIntegrityWarning.collectAsState()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -227,6 +231,8 @@ private fun AegiraRootScreen(runtime: AegiraRuntime, config: SkillConfig) {
                     config = config,
                     contactsCount = contacts.size,
                     hasModel = importedModel != null,
+                    keystoreStatus = keystoreStatus,
+                    cipherIntegrityWarning = cipherWarning,
                     lastError = lastError,
                     activeBanner = activeBanner,
                     onGoToPeople = { selectedTab = AegiraTab.PEOPLE }
@@ -251,6 +257,8 @@ private fun ShieldTab(
     config: SkillConfig,
     contactsCount: Int,
     hasModel: Boolean,
+    keystoreStatus: org.aegira.core.security.KeystoreSecurityStatus,
+    cipherIntegrityWarning: String?,
     lastError: org.aegira.core.model.AegiraError?,
     activeBanner: String?,
     onGoToPeople: () -> Unit
@@ -265,6 +273,7 @@ private fun ShieldTab(
 
     var testMessage by remember { mutableStateOf("Hey AEGIRA, turn on flashlight and send location") }
     var testSender by remember { mutableStateOf("Mother") }
+    var pendingDiagnosticRecipient by remember { mutableStateOf<TrustedContact?>(null) }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -301,6 +310,33 @@ private fun ShieldTab(
                         containerColor = colors.error,
                         onClick = { AegiraAccessibilityBridge.requestEmergencyStop() }
                     )
+                }
+            }
+        }
+
+        if (cipherIntegrityWarning != null) {
+            item {
+                SectionCard(containerColor = colors.errorContainer, borderColor = colors.error.copy(alpha = 0.45f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Rounded.WarningAmber, null, tint = colors.error)
+                        Text("Vault Integrity Warning", style = MaterialTheme.typography.titleMedium, color = colors.error)
+                    }
+                    Text(cipherIntegrityWarning, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+
+        item {
+            val hwOk = keystoreStatus.isVerifiedHardwareBacked && !keystoreStatus.keyInvalidated
+            val ksBg = if (keystoreStatus.keyInvalidated) colors.errorContainer else if (hwOk) colors.safeContainer else colors.warningContainer
+            val ksFg = if (keystoreStatus.keyInvalidated) colors.error else if (hwOk) colors.safe else colors.warning
+            SectionCard(containerColor = ksBg, borderColor = ksFg.copy(alpha = 0.35f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(Icons.Rounded.Security, null, tint = ksFg)
+                    Text(keystoreStatus.summary, style = MaterialTheme.typography.titleMedium, color = ksFg)
+                }
+                keystoreStatus.warningMessage?.let { warn ->
+                    Text(warn, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
                 }
             }
         }
@@ -416,12 +452,45 @@ private fun ShieldTab(
                     icon = Icons.Rounded.LocationOn,
                     onClick = {
                         scope.launch {
-                            runtime.sendTestStatusSmsToTrustedContact(testSender)
+                            val resolved = runtime.resolveDiagnosticSmsRecipient(testSender)
+                            if (resolved == null) {
+                                runtime.sendTestStatusSmsToTrustedContact(testSender)
+                            } else {
+                                pendingDiagnosticRecipient = resolved
+                            }
                         }
                     }
                 )
             }
         }
+    }
+
+    pendingDiagnosticRecipient?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDiagnosticRecipient = null },
+            title = { Text("Confirm Diagnostic SMS") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("AEGIRA will send a one-time offline status + GPS location SMS directly from this phone:")
+                    Text("Recipient: ${target.displayName}", style = MaterialTheme.typography.titleMedium)
+                    Text("Number: ${target.phoneOrEmail}", style = MaterialTheme.typography.bodyMedium, color = colors.mutedText)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val recipient = target
+                        pendingDiagnosticRecipient = null
+                        scope.launch {
+                            runtime.sendTestStatusSmsToTrustedContact(recipient.displayName, confirmedContactId = recipient.id)
+                        }
+                    }
+                ) { Text("Confirm & Send SMS") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDiagnosticRecipient = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -472,7 +541,7 @@ private fun PeopleTab(runtime: AegiraRuntime, contacts: List<TrustedContact>) {
             SectionCard {
                 Text("Trusted People", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    "Only saved phone contacts can be added. Leave the permission note empty to allow all safe tasks, or write in plain lines what they can or cannot ask. Unlocking with a password is OFF by default and requires a secret code word.",
+                    "Only saved phone contacts can be added. Every permission defaults to OFF — check only what each person may ask for. Locked-device Emergency Access requires a secret code word and never unlocks your phone.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.mutedText
                 )
@@ -510,22 +579,35 @@ private fun PeopleTab(runtime: AegiraRuntime, contacts: List<TrustedContact>) {
                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove", tint = colors.error)
                     }
                 }
-                Text(
-                    text = if (contact.permissionNote.isBlank()) {
-                        "Can ask for any enabled safe task"
-                    } else {
-                        contact.permissionNote
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (contact.permissionNote.isBlank()) colors.safe else MaterialTheme.colorScheme.onSurface
-                )
+                if (contact.needsPermissionReview) {
+                    Text(
+                        text = "Security update: review and choose explicit permissions (tap Edit).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.warning
+                    )
+                } else if (contact.permissionNote.isNotBlank()) {
+                    Text(
+                        text = "Memo: ${contact.permissionNote}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.mutedText
+                    )
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (contact.hasCodeWord) StatusPill("Secret code word set", colors.safe, colors.safeContainer)
-                    if (contact.canRequestEmergencyUnlock) {
-                        StatusPill("Unlock allowed (1 attempt)", colors.warning, colors.warningContainer)
+                    if (contact.capabilities.isEmpty()) {
+                        StatusPill("All permissions denied", colors.mutedText, MaterialTheme.colorScheme.surfaceVariant)
                     } else {
-                        StatusPill("Unlock blocked", colors.mutedText, MaterialTheme.colorScheme.surfaceVariant)
+                        contact.capabilities.sortedBy { it.ordinal }.forEach { cap ->
+                            val isEmergency = cap == ContactCapability.EMERGENCY_ACCESS
+                            StatusPill(
+                                text = capabilityLabel(cap),
+                                fg = if (isEmergency) colors.warning else colors.safe,
+                                bg = if (isEmergency) colors.warningContainer else colors.safeContainer
+                            )
+                        }
                     }
+                    if (contact.hasCodeWord) StatusPill("Secret code word set", colors.safe, colors.safeContainer)
+                    if (contact.allowSmsFallback) StatusPill("SMS fallback ON", colors.warning, colors.warningContainer)
+                    if (!contact.enabled) StatusPill("Disabled", colors.error, colors.errorContainer)
                 }
             }
         }
@@ -596,7 +678,12 @@ private fun TrustedPersonDialog(
 
     var permissionNote by remember(existing?.id) { mutableStateOf(existing?.permissionNote.orEmpty()) }
     var codeWord by remember(existing?.id) { mutableStateOf("") }
-    var allowUnlock by remember(existing?.id) { mutableStateOf(existing?.canRequestEmergencyUnlock ?: false) }
+    var selectedCapabilities by remember(existing?.id) {
+        mutableStateOf(existing?.capabilities ?: emptySet())
+    }
+    var allowSmsFallback by remember(existing?.id) {
+        mutableStateOf(existing?.allowSmsFallback ?: false)
+    }
 
     fun loadContacts() {
         scope.launch {
@@ -617,7 +704,8 @@ private fun TrustedPersonDialog(
     }
 
     val hasAnyCodeWord = codeWord.isNotBlank() || (existing?.hasCodeWord == true)
-    val unlockMissingCodeWord = allowUnlock && !hasAnyCodeWord
+    val emergencySelected = ContactCapability.EMERGENCY_ACCESS in selectedCapabilities
+    val emergencyMissingCodeWord = emergencySelected && !hasAnyCodeWord
 
     if (showContactPicker) {
         val filtered = allContacts.filter { c ->
@@ -722,15 +810,6 @@ private fun TrustedPersonDialog(
                     )
                 }
                 OutlinedTextField(
-                    value = permissionNote,
-                    onValueChange = { permissionNote = it },
-                    label = { Text("What they can or cannot ask") },
-                    placeholder = { Text("Leave empty for all safe tasks\ne.g. \"can ask to make calls\"\ne.g. \"no mobile data\"") },
-                    minLines = 3,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
                     value = codeWord,
                     onValueChange = { codeWord = it },
                     label = {
@@ -738,52 +817,76 @@ private fun TrustedPersonDialog(
                             if (existing?.hasCodeWord == true) {
                                 "Secret code word (leave blank to keep)"
                             } else {
-                                "Secret code word (compulsory for unlock)"
+                                "Secret code word (required for Emergency Access)"
                             }
                         )
                     },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = allowUnlock,
-                        onCheckedChange = { allowUnlock = it }
-                    )
-                    Text(
-                        "Allow opening phone with password (once per request; requires secret code word anywhere in message)",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                Text("Allowed Capabilities (default: all denied)", style = MaterialTheme.typography.titleMedium)
+                ContactCapability.entries.forEach { cap ->
+                    val checked = cap in selectedCapabilities
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { isChecked ->
+                                selectedCapabilities = if (isChecked) {
+                                    selectedCapabilities + cap
+                                } else {
+                                    selectedCapabilities - cap
+                                }
+                            }
+                        )
+                        Column {
+                            Text(capabilityLabel(cap), style = MaterialTheme.typography.bodyMedium)
+                            Text(capabilityDescription(cap), style = MaterialTheme.typography.labelMedium, color = colors.mutedText)
+                        }
+                    }
                 }
-                if (unlockMissingCodeWord) {
+                if (emergencyMissingCodeWord) {
                     Text(
-                        "Add a secret code word above before turning on phone unlock.",
+                        "Add a secret code word above before enabling locked-device Emergency Access.",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.error
                     )
                 }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Checkbox(
+                        checked = allowSmsFallback,
+                        onCheckedChange = { allowSmsFallback = it }
+                    )
+                    Column {
+                        Text("Allow carrier SMS fallback (off by default)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Permits SMS fallback only when Send Messages + Global Messaging + verified identity hold and in-app reply is unavailable or fails.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.mutedText
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = permissionNote,
+                    onValueChange = { permissionNote = it },
+                    label = { Text("Personal note (memo only)") },
+                    placeholder = { Text("Optional reminder for you only — permissions are enforced strictly from checkboxes above") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
             TextButton(
-                enabled = selectedContact != null && !unlockMissingCodeWord,
+                enabled = selectedContact != null && !emergencyMissingCodeWord,
                 onClick = {
                     val chosen = selectedContact ?: return@TextButton
-                    val allSafeActions = buildSet {
-                        add(ActionType.TOGGLE_FLASHLIGHT)
-                        add(ActionType.TOGGLE_MOBILE_DATA)
-                        add(ActionType.OPEN_QUICK_SETTINGS)
-                        add(ActionType.OPEN_APP)
-                        add(ActionType.SEARCH_CONTACT)
-                        add(ActionType.CALL_CONTACT)
-                        add(ActionType.NAVIGATE_PHONE)
-                        add(ActionType.TAP_ANCHOR)
-                        add(ActionType.VERIFY_STATE)
-                        add(ActionType.GET_STATUS_SNAPSHOT)
-                        add(ActionType.SHARE_LOCATION_TO_REQUESTER)
-                        if (allowUnlock) add(ActionType.REQUEST_EMERGENCY_UNLOCK)
-                        add(ActionType.ABORT)
-                    }
                     onSave(
                         TrustedContact(
                             id = existing?.id ?: UUID.randomUUID().toString(),
@@ -792,8 +895,9 @@ private fun TrustedPersonDialog(
                             phoneOrEmail = chosen.phoneNumber,
                             hasCodeWord = hasAnyCodeWord,
                             permissionNote = permissionNote.trim(),
-                            allowedActions = allSafeActions,
-                            canRequestEmergencyUnlock = allowUnlock,
+                            capabilities = selectedCapabilities,
+                            allowSmsFallback = allowSmsFallback,
+                            needsPermissionReview = false,
                             enabled = existing?.enabled ?: true
                         ),
                         codeWord.trim().takeIf { it.isNotEmpty() },
@@ -879,7 +983,7 @@ private fun SkillsTab(
     }
 
     fun updateConfig(transform: (SkillConfig) -> SkillConfig) {
-        scope.launch { runtime.vault.saveSkillConfig(transform(config)) }
+        scope.launch { runtime.vault.updateSkillConfig(transform) }
     }
 
     LazyColumn(
@@ -923,10 +1027,18 @@ private fun SkillsTab(
                     accentColor = colors.accent
                 )
                 BigToggleRow(
-                    title = "Emergency Unlock (Opt-In)",
-                    subtitle = "Off by default. PIN is never seen by AI & wiped immediately. Modern Android/Vivo may block PIN taps.",
-                    checked = config.emergencyUnlockEnabled,
-                    onCheckedChange = { v -> updateConfig { it.copy(emergencyUnlockEnabled = v) } },
+                    title = "Automated Replies (Messaging · Opt-In)",
+                    subtitle = "Off by default. Required globally before any trusted contact can receive automated status, location, or safe failure replies.",
+                    checked = config.messagingEnabled,
+                    onCheckedChange = { v -> updateConfig { it.copy(messagingEnabled = v) } },
+                    icon = Icons.Rounded.Sms,
+                    accentColor = colors.accent
+                )
+                BigToggleRow(
+                    title = "Locked-Device Emergency Access (Opt-In)",
+                    subtitle = "Off by default. Allows authorized emergency operations (e.g. Flashlight/Status) while locked with secret code word. Never unlocks your phone.",
+                    checked = config.emergencyAccessEnabled,
+                    onCheckedChange = { v -> updateConfig { it.copy(emergencyAccessEnabled = v) } },
                     icon = Icons.Rounded.Key,
                     accentColor = colors.warning
                 )
@@ -1162,6 +1274,32 @@ private fun ActivityTab(runtime: AegiraRuntime, entries: List<ActivityEntry>) {
             }
         }
     }
+}
+
+private fun capabilityLabel(capability: ContactCapability): String = when (capability) {
+    ContactCapability.READ_PHONE_STATUS -> "Read phone status"
+    ContactCapability.SHARE_LOCATION -> "Share location"
+    ContactCapability.TOGGLE_FLASHLIGHT -> "Toggle flashlight"
+    ContactCapability.TOGGLE_MOBILE_DATA -> "Toggle mobile data"
+    ContactCapability.OPEN_APPLICATIONS -> "Open applications"
+    ContactCapability.NAVIGATE_APPLICATIONS -> "Navigate applications"
+    ContactCapability.SEARCH_CONTACTS -> "Search contacts"
+    ContactCapability.INITIATE_CALLS -> "Initiate calls"
+    ContactCapability.SEND_MESSAGES -> "Send messages"
+    ContactCapability.EMERGENCY_ACCESS -> "Emergency access (locked)"
+}
+
+private fun capabilityDescription(capability: ContactCapability): String = when (capability) {
+    ContactCapability.READ_PHONE_STATUS -> "Battery, charging, lock state, idle time (no GPS)"
+    ContactCapability.SHARE_LOCATION -> "Last-known GPS coordinates"
+    ContactCapability.TOGGLE_FLASHLIGHT -> "Turn rear torch ON or OFF"
+    ContactCapability.TOGGLE_MOBILE_DATA -> "Toggle Mobile Data in Quick Settings"
+    ContactCapability.OPEN_APPLICATIONS -> "Open non-blocked apps"
+    ContactCapability.NAVIGATE_APPLICATIONS -> "Multi-step screen navigation"
+    ContactCapability.SEARCH_CONTACTS -> "Search contacts in Phone app"
+    ContactCapability.INITIATE_CALLS -> "Place calls to found contacts"
+    ContactCapability.SEND_MESSAGES -> "Send authorized status, location, and safe failure replies (requires Global Messaging skill)"
+    ContactCapability.EMERGENCY_ACCESS -> "Run permitted locked-device actions (requires code word; never unlocks phone)"
 }
 
 private fun queryFileName(context: android.content.Context, uri: Uri): String? =

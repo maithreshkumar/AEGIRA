@@ -22,7 +22,10 @@ import org.aegira.core.model.DesiredToggleState
 import org.aegira.core.model.NavOp
 import org.aegira.core.model.NavStepDecision
 import org.aegira.core.model.NormalizedBox
+import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.PlannerSource
+import org.aegira.core.security.InputSanitizer
+import org.aegira.core.security.RedLinePolicy
 import org.aegira.core.security.Sha256Verifier
 import java.io.File
 import java.io.FileOutputStream
@@ -54,7 +57,7 @@ interface LocalPlannerEngine {
 object AegiraSystemPrompt {
     const val PLANNER_PROMPT = """Offline phone planner. No memory. Return ONLY compact JSON:
 {"summary":"short","confidence":0.95,"steps":[{"index":0,"type":"ALLOWED_ACTION","label":"short","desiredState":"ON|OFF|TOGGLE|null","targetQuery":"contact or app name or null"}]}
-Rules: Understand broken English, shortcuts (pls,trn,flsh,lgt,mob,loc,whr,batt), typos, emojis. Use ONLY actions in allowed. Respect scope note by intent (empty=all allowed). IMPORTANT: If cmd says "call me", "call back", "ring me", or "call myself", targetQuery MUST be the value of "from" (the sender's own name, NEVER the literal word "me"). "send me your location" means the phone owner's real GPS location via SHARE_LOCATION_TO_REQUESTER. For calling/finding a person, use CALL_CONTACT or SEARCH_CONTACT with targetQuery. For opening an app, use OPEN_APP with targetQuery. If unsafe/disallowed/unclear, emit 1 step "ABORT". If pin=true and locked=true and REQUEST_EMERGENCY_UNLOCK allowed, put it first. Max 8 steps."""
+Rules: Understand broken English, shortcuts (pls,trn,flsh,lgt,mob,loc,whr,batt), typos, emojis. Use ONLY actions in allowed. IMPORTANT: If cmd says "call me", "call back", "ring me", or "call myself", targetQuery MUST be the value of "from" (the sender's own name, NEVER the literal word "me"). "send me your location" means the phone owner's real GPS location via SHARE_LOCATION_TO_REQUESTER. For calling/finding a person, use CALL_CONTACT or SEARCH_CONTACT with targetQuery. For opening an app, use OPEN_APP with targetQuery. If unsafe/disallowed/unclear, emit 1 step "ABORT". Max 8 steps."""
 
     const val NAV_STEP_PROMPT = """Offline phone navigator. Pick ONE next action for the goal from the numbered screen items.
 Return ONLY JSON: {"op":"TAP|TYPE|SCROLL_DOWN|SCROLL_UP|BACK|DONE|ABORT","id":2,"text":"only for TYPE","why":"short if ABORT"}
@@ -97,6 +100,10 @@ object PlanJsonParser {
     private val json = Json { ignoreUnknownKeys = false; isLenient = false }
     private val lenientJson = Json { ignoreUnknownKeys = true }
     private const val MIN_CONFIDENCE = 0.55f
+    private val prohibitedAnchorKeywords = Regex(
+        "\\b(pin|passcode|password|unlock|keypad|lock\\s*screen|pattern)\\b",
+        RegexOption.IGNORE_CASE
+    )
 
     fun parseAndValidate(
         rawModelText: String,
@@ -110,6 +117,9 @@ object PlanJsonParser {
             .getOrElse { return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed())) }
 
         if (dto.steps.isEmpty() || dto.steps.size > ActionPlan.MAX_STEPS) {
+            return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+        }
+        if (!dto.confidence.isFinite() || dto.confidence > 1.0f) {
             return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
         }
         if (dto.confidence < MIN_CONFIDENCE) {
@@ -134,29 +144,80 @@ object PlanJsonParser {
                 )
             }
 
-            val toggle = s.desiredState?.takeIf { it.isNotBlank() && !it.equals("null", true) }?.let {
-                runCatching { DesiredToggleState.valueOf(it.trim().uppercase()) }.getOrNull()
+            val rawDesired = s.desiredState?.trim()
+            val toggle = if (!rawDesired.isNullOrEmpty() && !rawDesired.equals("null", true)) {
+                runCatching { DesiredToggleState.valueOf(rawDesired.uppercase()) }
+                    .getOrElse { return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed())) }
+            } else null
+
+            val rawAnchor = s.anchorRole?.trim()
+            val role = if (!rawAnchor.isNullOrEmpty() && !rawAnchor.equals("null", true)) {
+                runCatching { AnchorRole.valueOf(rawAnchor.uppercase()) }
+                    .getOrElse { return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed())) }
+            } else null
+
+            if (role == AnchorRole.LOCK_PAD_CONTAINER) {
+                return Result.failure(
+                    PlanValidationException(AegiraErrors.safetyBlocked("Lock keypad anchor access is prohibited."))
+                )
             }
-            val role = s.anchorRole?.takeIf { it.isNotBlank() && !it.equals("null", true) }?.let {
-                runCatching { AnchorRole.valueOf(it.trim().uppercase()) }.getOrNull()
+
+            val anchorConsistencyErr = validateStepAnchorConsistency(actionType, role, envelope.availableAnchorRoles)
+            if (anchorConsistencyErr != null) {
+                return Result.failure(PlanValidationException(anchorConsistencyErr))
+            }
+
+            val cleanPkg = s.expectedPackage?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+            if (cleanPkg != null && RedLinePolicy.isPackageBlocked(cleanPkg)) {
+                return Result.failure(
+                    PlanValidationException(AegiraErrors.safetyBlocked("Blocked package target ($cleanPkg) is prohibited."))
+                )
+            }
+
+            val cleanQuery = s.targetQuery?.trim()
+                ?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                ?.let { InputSanitizer.sanitize(it, maxLength = 60) }
+                ?.takeIf { it.isNotEmpty() }
+            if (cleanQuery != null && RedLinePolicy.findBlockedPhraseInCommand(cleanQuery) != null) {
+                return Result.failure(
+                    PlanValidationException(AegiraErrors.safetyBlocked("AI proposed blocked command target text."))
+                )
+            }
+
+            val cleanLabel = InputSanitizer.sanitize(s.label, maxLength = 60).ifEmpty { actionType.name }
+            if (RedLinePolicy.findBlockedPhraseInCommand(cleanLabel) != null) {
+                return Result.failure(
+                    PlanValidationException(AegiraErrors.safetyBlocked("AI proposed blocked step label."))
+                )
             }
 
             ActionStep(
                 index = idx,
                 type = actionType,
-                label = s.label.trim().take(60).ifEmpty { actionType.name },
+                label = cleanLabel,
                 desiredState = toggle,
                 anchorRole = role,
-                expectedPackage = s.expectedPackage?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) },
-                targetQuery = s.targetQuery?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }?.take(60),
-                verificationHint = s.verificationHint?.trim()?.take(80)
+                expectedPackage = cleanPkg,
+                targetQuery = cleanQuery,
+                verificationHint = s.verificationHint?.let { InputSanitizer.sanitize(it, maxLength = 80) }
+                    ?.takeIf { it.isNotEmpty() }
             )
         }
 
+        val policyError = PermissionPolicy.validatePlanSteps(
+            steps = steps,
+            allowedActions = envelope.allowedActions,
+            isDeviceLocked = envelope.isPhoneCurrentlyLocked
+        )
+        if (policyError != null) {
+            return Result.failure(PlanValidationException(policyError))
+        }
+
+        val cleanSummary = InputSanitizer.sanitize(dto.summary, maxLength = 80).ifEmpty { "Planned action" }
         return Result.success(
             ActionPlan(
                 requestId = envelope.requestId,
-                summary = dto.summary.trim().take(80).ifEmpty { "Planned action" },
+                summary = cleanSummary,
                 steps = steps,
                 plannedBy = source,
                 confidence = dto.confidence
@@ -164,31 +225,118 @@ object PlanJsonParser {
         )
     }
 
+    private fun validateStepAnchorConsistency(
+        actionType: ActionType,
+        anchorRole: AnchorRole?,
+        availableAnchors: Set<AnchorRole>
+    ): AegiraError? {
+        if (actionType == ActionType.TAP_ANCHOR && anchorRole == null) {
+            return AegiraErrors.safetyBlocked("TAP_ANCHOR requires a specific non-ambiguous anchorRole.")
+        }
+        if (actionType == ActionType.TAP_ANCHOR &&
+            anchorRole != AnchorRole.MOBILE_DATA_TILE &&
+            anchorRole != AnchorRole.QUICK_SETTINGS_HANDLE
+        ) {
+            return AegiraErrors.safetyBlocked("TAP_ANCHOR cannot use anchorRole ${anchorRole?.name}.")
+        }
+        if (anchorRole != null) {
+            val validForAction = when (actionType) {
+                ActionType.TOGGLE_FLASHLIGHT -> anchorRole == AnchorRole.FLASHLIGHT_TILE
+                ActionType.TOGGLE_MOBILE_DATA -> anchorRole == AnchorRole.MOBILE_DATA_TILE
+                ActionType.OPEN_QUICK_SETTINGS -> anchorRole == AnchorRole.QUICK_SETTINGS_HANDLE
+                ActionType.TAP_ANCHOR -> anchorRole == AnchorRole.MOBILE_DATA_TILE || anchorRole == AnchorRole.QUICK_SETTINGS_HANDLE
+                ActionType.VERIFY_STATE -> anchorRole != AnchorRole.LOCK_PAD_CONTAINER
+                else -> false
+            }
+            if (!validForAction) {
+                return AegiraErrors.safetyBlocked("Anchor ${anchorRole.name} is inconsistent with step ${actionType.name}.")
+            }
+            if (actionType == ActionType.TAP_ANCHOR && availableAnchors.isNotEmpty() && anchorRole !in availableAnchors) {
+                return AegiraErrors.safetyBlocked("Anchor ${anchorRole.name} is missing or stale relative to validated screen anchors.")
+            }
+        }
+        return null
+    }
+
     fun parseNavDecision(rawModelText: String): Result<NavStepDecision> {
         val extracted = extractJsonObject(rawModelText)
             ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
-        return runCatching {
-            lenientJson.decodeFromString<NavStepDecision>(extracted)
-        }.recoverCatching {
-            throw PlanValidationException(AegiraErrors.modelParseFailed())
+        val decision = runCatching {
+            json.decodeFromString<NavStepDecision>(extracted)
+        }.getOrElse {
+            return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
         }
+        val cleanText = decision.text?.let { InputSanitizer.sanitize(it, maxLength = 120) }
+        val cleanWhy = decision.why?.let { InputSanitizer.sanitize(it, maxLength = 80) }
+        val decId = decision.id
+        when (decision.op) {
+            NavOp.TAP -> if (decId == null || decId <= 0) {
+                return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+            }
+            NavOp.TYPE -> {
+                if (decId == null || decId <= 0 || cleanText.isNullOrEmpty()) {
+                    return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+                }
+                if (RedLinePolicy.findBlockedPhraseInCommand(cleanText) != null) {
+                    return Result.failure(
+                        PlanValidationException(AegiraErrors.safetyBlocked("Navigation input blocked by security policy."))
+                    )
+                }
+            }
+            NavOp.SCROLL_DOWN, NavOp.SCROLL_UP, NavOp.BACK, NavOp.DONE, NavOp.ABORT -> Unit
+        }
+        return Result.success(decision.copy(text = cleanText, why = cleanWhy))
     }
 
-    fun parseAnchorBox(rawModelText: String): Result<NormalizedBox> {
+    fun parseAnchorBox(rawModelText: String, targetRole: AnchorRole? = null): Result<NormalizedBox> {
+        if (targetRole == AnchorRole.LOCK_PAD_CONTAINER) {
+            return Result.failure(
+                PlanValidationException(AegiraErrors.safetyBlocked("Lock keypad anchor mapping is permanently prohibited."))
+            )
+        }
         val extracted = extractJsonObject(rawModelText)
-            ?: return Result.failure(IllegalArgumentException("No box JSON returned"))
+            ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
         val box = runCatching {
             lenientJson.decodeFromString<NormalizedBox>(extracted)
-        }.getOrElse { return Result.failure(it) }
+        }.getOrElse { return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed())) }
 
-        val clamped = box.copy(
-            xPct = box.xPct.coerceIn(0.05f, 0.95f),
-            yPct = box.yPct.coerceIn(0.05f, 0.95f),
-            wPct = box.wPct.coerceIn(0.04f, 0.9f),
-            hPct = box.hPct.coerceIn(0.03f, 0.9f),
-            confidence = box.confidence.coerceIn(0f, 1f)
-        )
-        return Result.success(clamped)
+        if (!box.xPct.isFinite() || !box.yPct.isFinite() ||
+            !box.wPct.isFinite() || !box.hPct.isFinite() || !box.confidence.isFinite()
+        ) {
+            return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+        }
+        if (box.xPct !in 0.01f..0.99f || box.yPct !in 0.01f..0.99f ||
+            box.wPct !in 0.01f..0.95f || box.hPct !in 0.01f..0.95f
+        ) {
+            return Result.failure(
+                PlanValidationException(AegiraErrors.safetyBlocked("Suggested screen anchor bounds are invalid or out of screen range."))
+            )
+        }
+        val left = box.xPct - (box.wPct / 2f)
+        val right = box.xPct + (box.wPct / 2f)
+        val top = box.yPct - (box.hPct / 2f)
+        val bottom = box.yPct + (box.hPct / 2f)
+        if (left < -0.02f || right > 1.02f || top < -0.02f || bottom > 1.02f) {
+            return Result.failure(
+                PlanValidationException(AegiraErrors.safetyBlocked("Suggested anchor box extends outside screen boundaries."))
+            )
+        }
+        if (box.confidence !in MIN_CONFIDENCE..1.0f) {
+            return Result.failure(
+                PlanValidationException(
+                    AegiraErrors.hallucinationAbort("Suggested anchor confidence is missing or too low.")
+                )
+            )
+        }
+        val cleanLabel = InputSanitizer.sanitize(box.suggestedLabel, maxLength = 40)
+        if (RedLinePolicy.findBlockedPhraseInCommand(cleanLabel) != null ||
+            prohibitedAnchorKeywords.containsMatchIn(cleanLabel)
+        ) {
+            return Result.failure(
+                PlanValidationException(AegiraErrors.safetyBlocked("Suggested anchor label references prohibited UI."))
+            )
+        }
+        return Result.success(box.copy(suggestedLabel = cleanLabel))
     }
 
     private fun extractJsonObject(text: String): String? {
@@ -259,78 +407,47 @@ class DeterministicMockPlanner : LocalPlannerEngine {
         val openAppMatch = Regex("\\bopen\\s+([a-z0-9][a-z0-9\\s]{0,24})").find(rawLower)
         val wantsCall = callMatch != null || wantsCallIntent(rawLower)
 
-        if (envelope.hasEphemeralUnlockToken && envelope.isPhoneCurrentlyLocked) {
-            addStep(ActionType.REQUEST_EMERGENCY_UNLOCK, "Attempt one-time emergency unlock")
+        val wantsSearchOnly = rawLower.contains("search") || rawLower.contains("find")
+        val callAuthorized = if (wantsSearchOnly) {
+            ActionType.SEARCH_CONTACT in envelope.allowedActions
+        } else {
+            ActionType.CALL_CONTACT in envelope.allowedActions
         }
 
-        // Intent-based scope filtering from the Trusted Person's plain-text note
-        // (Empty note = allowed to request any enabled safe skill!)
-        val scopeNote = envelope.contactScopeNote.trim().lowercase()
-        val scopeDenied = mutableSetOf<ActionType>()
-        if (scopeNote.isNotEmpty()) {
-            val isAllowOnlyPhrase = Regex("\\b(only|just|can\\s+ask|can\\s+make|can\\s+use|is\\s+fine|allowed)\\b").containsMatchIn(scopeNote) &&
-                !Regex("\\b(cannot|can't|cant|don't|dont|do\\s+not|never|no|except|without|block)\\b").containsMatchIn(scopeNote)
-
-            val mentionsFlash = Regex("\\b(flash\\s*light|flash|torch|light|lgt)\\b").containsMatchIn(scopeNote)
-            val mentionsData = Regex("\\b(mobile\\s*data|data|internet|net|4g|5g)\\b").containsMatchIn(scopeNote)
-            val mentionsLoc = Regex("\\b(location|loc|gps|where|map)\\b").containsMatchIn(scopeNote)
-            val mentionsStatus = Regex("\\b(status|battery|batt|check)\\b").containsMatchIn(scopeNote)
-            val mentionsCalls = Regex("\\b(call|calls|calling|phone\\s*call|dial|ring)\\b").containsMatchIn(scopeNote)
-
-            if (isAllowOnlyPhrase) {
-                if (!mentionsFlash) scopeDenied += ActionType.TOGGLE_FLASHLIGHT
-                if (!mentionsData) {
-                    scopeDenied += ActionType.TOGGLE_MOBILE_DATA
-                    scopeDenied += ActionType.OPEN_QUICK_SETTINGS
-                }
-                if (!mentionsLoc) scopeDenied += ActionType.SHARE_LOCATION_TO_REQUESTER
-                if (!mentionsStatus) scopeDenied += ActionType.GET_STATUS_SNAPSHOT
-                if (!mentionsCalls) {
-                    scopeDenied += ActionType.CALL_CONTACT
-                    scopeDenied += ActionType.SEARCH_CONTACT
-                }
-            } else {
-                // Deny phrasing ("cannot turn on data", "no flashlight", "do not share location", "no calls")
-                if (mentionsFlash) scopeDenied += ActionType.TOGGLE_FLASHLIGHT
-                if (mentionsData) {
-                    scopeDenied += ActionType.TOGGLE_MOBILE_DATA
-                    scopeDenied += ActionType.OPEN_QUICK_SETTINGS
-                }
-                if (mentionsLoc) scopeDenied += ActionType.SHARE_LOCATION_TO_REQUESTER
-                if (mentionsStatus) scopeDenied += ActionType.GET_STATUS_SNAPSHOT
-                if (mentionsCalls) {
-                    scopeDenied += ActionType.CALL_CONTACT
-                    scopeDenied += ActionType.SEARCH_CONTACT
-                }
-            }
-        }
-
-        if (wantsCall && ActionType.CALL_CONTACT in scopeDenied) {
+        if (wantsFlashlight && ActionType.TOGGLE_FLASHLIGHT !in envelope.allowedActions) {
             return Result.failure(
                 PlanValidationException(
-                    AegiraErrors.safetyBlocked("This person's note does not allow call requests.")
+                    AegiraErrors.safetyBlocked("Flashlight control is not authorized for this contact.")
                 )
             )
         }
-
-        if (wantsFlashlight && ActionType.TOGGLE_FLASHLIGHT in scopeDenied) {
+        if (wantsMobileData && ActionType.TOGGLE_MOBILE_DATA !in envelope.allowedActions) {
             return Result.failure(
                 PlanValidationException(
-                    AegiraErrors.safetyBlocked("This person's note does not allow flashlight requests.")
+                    AegiraErrors.safetyBlocked("Mobile data control is not authorized for this contact.")
                 )
             )
         }
-        if (wantsMobileData && ActionType.TOGGLE_MOBILE_DATA in scopeDenied) {
+        if (wantsLocation && ActionType.SHARE_LOCATION_TO_REQUESTER !in envelope.allowedActions) {
             return Result.failure(
                 PlanValidationException(
-                    AegiraErrors.safetyBlocked("This person's note does not allow mobile data requests.")
+                    AegiraErrors.safetyBlocked("Location sharing is not authorized for this contact.")
                 )
             )
         }
-        if (wantsLocation && ActionType.SHARE_LOCATION_TO_REQUESTER in scopeDenied) {
+        if (wantsCall && !callAuthorized) {
             return Result.failure(
                 PlanValidationException(
-                    AegiraErrors.safetyBlocked("This person's note does not allow location requests.")
+                    AegiraErrors.safetyBlocked("Contact search/calling is not authorized for this contact.")
+                )
+            )
+        }
+        if (openAppMatch != null && !wantsFlashlight && !wantsMobileData && !wantsCall &&
+            ActionType.OPEN_APP !in envelope.allowedActions
+        ) {
+            return Result.failure(
+                PlanValidationException(
+                    AegiraErrors.safetyBlocked("Opening applications is not authorized for this contact.")
                 )
             )
         }
@@ -375,10 +492,9 @@ class DeterministicMockPlanner : LocalPlannerEngine {
             } else {
                 rawTarget.ifEmpty { envelope.requesterName.ifBlank { "contact" } }
             }
-            val isSearchOnly = rawLower.contains("search") || rawLower.contains("find")
             addStep(
-                type = if (isSearchOnly) ActionType.SEARCH_CONTACT else ActionType.CALL_CONTACT,
-                label = if (isSearchOnly) "Find contact $targetName" else "Locate & call $targetName",
+                type = if (wantsSearchOnly) ActionType.SEARCH_CONTACT else ActionType.CALL_CONTACT,
+                label = if (wantsSearchOnly) "Find contact $targetName" else "Locate & call $targetName",
                 query = targetName
             )
         } else if (openAppMatch != null && !wantsFlashlight && !wantsMobileData) {
@@ -386,9 +502,12 @@ class DeterministicMockPlanner : LocalPlannerEngine {
             addStep(ActionType.OPEN_APP, "Open $appName", query = appName)
         }
 
+        if (wantsStatus && ActionType.GET_STATUS_SNAPSHOT in envelope.allowedActions) {
+            addStep(ActionType.GET_STATUS_SNAPSHOT, "Collect phone status snapshot")
+        }
         if (wantsLocation) {
-            addStep(ActionType.SHARE_LOCATION_TO_REQUESTER, "Collect status and live location")
-        } else if (wantsStatus || steps.isEmpty()) {
+            addStep(ActionType.SHARE_LOCATION_TO_REQUESTER, "Collect live location")
+        } else if (steps.isEmpty()) {
             addStep(ActionType.GET_STATUS_SNAPSHOT, "Collect phone status snapshot")
         }
 
@@ -400,11 +519,21 @@ class DeterministicMockPlanner : LocalPlannerEngine {
             )
         }
 
+        val finalSteps = steps.take(ActionPlan.MAX_STEPS)
+        val policyError = PermissionPolicy.validatePlanSteps(
+            steps = finalSteps,
+            allowedActions = envelope.allowedActions,
+            isDeviceLocked = envelope.isPhoneCurrentlyLocked
+        )
+        if (policyError != null) {
+            return Result.failure(PlanValidationException(policyError))
+        }
+
         return Result.success(
             ActionPlan(
                 requestId = envelope.requestId,
-                summary = steps.joinToString(" · ") { it.label }.take(80),
-                steps = steps.take(ActionPlan.MAX_STEPS),
+                summary = finalSteps.joinToString(" · ") { it.label }.take(80),
+                steps = finalSteps,
                 plannedBy = source,
                 confidence = 0.99f
             )
@@ -447,7 +576,9 @@ class DeterministicMockPlanner : LocalPlannerEngine {
             AnchorRole.FLASHLIGHT_TILE -> NormalizedBox(0.72f, 0.28f, 0.24f, 0.11f, 0.50f, "Flashlight")
             AnchorRole.QUICK_SETTINGS_HANDLE -> NormalizedBox(0.50f, 0.04f, 0.30f, 0.04f, 0.60f, "Top Handle")
             AnchorRole.CONFIRM_DIALOG_BUTTON -> NormalizedBox(0.70f, 0.56f, 0.24f, 0.07f, 0.50f, "Confirm")
-            AnchorRole.LOCK_PAD_CONTAINER -> NormalizedBox(0.50f, 0.72f, 0.80f, 0.34f, 0.50f, "Keypad")
+            AnchorRole.LOCK_PAD_CONTAINER -> return Result.failure(
+                PlanValidationException(AegiraErrors.safetyBlocked("Lock keypad anchor mapping is permanently prohibited."))
+            )
         }
         return Result.success(box)
     }

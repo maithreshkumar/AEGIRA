@@ -8,7 +8,10 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.LogSeverity
 import com.google.ai.edge.litertlm.ThinkingConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -41,23 +44,24 @@ class LiteRtLmPlannerEngine(
 ) : LocalPlannerEngine {
 
     override val source: PlannerSource = PlannerSource.GEMMA_4_E2B_LITERTLM
+    private val lifecycleLock = Any()
     @Volatile
     private var activeEngine: Engine? = null
     @Volatile
     private var activeConversation: Conversation? = null
+    @Volatile
+    private var unloaded = false
 
     private fun buildCompactPayload(envelope: CommandEnvelope): String = buildJsonObject {
         put("cmd", envelope.sanitizedCommand)
         if (envelope.requesterName.isNotBlank()) put("from", envelope.requesterName)
-        if (envelope.contactScopeNote.isNotBlank()) put("scope", envelope.contactScopeNote)
         putJsonArray("allowed") {
             envelope.allowedActions.forEach { add(it.name) }
         }
         put("locked", envelope.isPhoneCurrentlyLocked)
-        if (envelope.hasEphemeralUnlockToken) put("pin", true)
     }.toString()
 
-    private fun initFastEngine(): Pair<Engine, String> {
+    private suspend fun initFastEngine(): Pair<Engine, String> {
         val cacheDir = File(File(modelPath).parentFile ?: File("."), "litert_cache").apply { mkdirs() }.absolutePath
         Engine.setNativeMinLogSeverity(LogSeverity.ERROR)
 
@@ -68,6 +72,8 @@ class LiteRtLmPlannerEngine(
         )
         var lastError: Throwable? = null
         for ((name, backend) in candidates) {
+            currentCoroutineContext().ensureActive()
+            if (unloaded) throw CancellationException("Planner cancelled before initialization")
             try {
                 val engine = Engine(
                     EngineConfig(
@@ -79,6 +85,8 @@ class LiteRtLmPlannerEngine(
                 )
                 engine.initialize()
                 return engine to name
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 android.util.Log.w("AEGIRA_TRACE", "Backend $name unavailable (${t.message}), trying fallback")
                 lastError = t
@@ -92,11 +100,19 @@ class LiteRtLmPlannerEngine(
         if (!file.exists()) {
             return@withContext Result.failure(PlanValidationException(AegiraErrors.modelNotLoaded()))
         }
+        unloaded = false
 
         try {
+            currentCoroutineContext().ensureActive()
             val tInit = System.currentTimeMillis()
             val (engine, backendName) = initFastEngine()
-            activeEngine = engine
+            synchronized(lifecycleLock) {
+                if (unloaded) {
+                    runCatching { engine.close() }
+                    throw CancellationException("Planner wiped during engine initialization")
+                }
+                activeEngine = engine
+            }
             android.util.Log.i(
                 "AEGIRA_TRACE",
                 "LiteRT-LM init ok backend=$backendName took=${System.currentTimeMillis() - tInit}ms"
@@ -113,7 +129,14 @@ class LiteRtLmPlannerEngine(
                     thinkingConfig = fastThinkingOff
                 )
             )
-            activeConversation = conversation
+            synchronized(lifecycleLock) {
+                if (unloaded) {
+                    runCatching { conversation.cancelProcess() }
+                    runCatching { conversation.close() }
+                    throw CancellationException("Planner wiped before generation")
+                }
+                activeConversation = conversation
+            }
             val tGen = System.currentTimeMillis()
             conversation.use { conv ->
                 conv.sendMessageStream(
@@ -121,6 +144,7 @@ class LiteRtLmPlannerEngine(
                     maxOutputToken = 200,
                     thinkingConfig = fastThinkingOff
                 ).collect { chunk ->
+                    currentCoroutineContext().ensureActive()
                     rawResponse.append(chunk.toString())
                 }
             }
@@ -131,6 +155,8 @@ class LiteRtLmPlannerEngine(
             )
 
             PlanJsonParser.parseAndValidate(rawResponse.toString(), envelope, source)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             android.util.Log.e("AEGIRA_TRACE", "LiteRT-LM failure: ${t::class.java.simpleName}: ${t.message}")
             Result.failure(
@@ -156,8 +182,17 @@ class LiteRtLmPlannerEngine(
             return@withContext Result.failure(PlanValidationException(AegiraErrors.modelNotLoaded()))
         }
         try {
+            currentCoroutineContext().ensureActive()
             // Keep engine warm across steps of THIS single navigation task (wiped in finally{} after task ends!).
-            val engine = activeEngine ?: initFastEngine().first.also { activeEngine = it }
+            val engine = activeEngine ?: initFastEngine().first.also {
+                synchronized(lifecycleLock) {
+                    if (unloaded) {
+                        runCatching { it.close() }
+                        throw CancellationException("Planner wiped during nav initialization")
+                    }
+                    activeEngine = it
+                }
+            }
             val fastThinkingOff = ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
             val prompt = buildJsonObject {
                 put("goal", goal.take(120))
@@ -174,16 +209,28 @@ class LiteRtLmPlannerEngine(
                     thinkingConfig = fastThinkingOff
                 )
             )
-            activeConversation = conv
+            synchronized(lifecycleLock) {
+                if (unloaded) {
+                    runCatching { conv.cancelProcess() }
+                    runCatching { conv.close() }
+                    throw CancellationException("Planner wiped before nav step")
+                }
+                activeConversation = conv
+            }
             conv.use { c ->
                 c.sendMessageStream(
                     text = prompt,
                     maxOutputToken = 100,
                     thinkingConfig = fastThinkingOff
-                ).collect { chunk -> rawResponse.append(chunk.toString()) }
+                ).collect { chunk ->
+                    currentCoroutineContext().ensureActive()
+                    rawResponse.append(chunk.toString())
+                }
             }
             activeConversation = null
             PlanJsonParser.parseNavDecision(rawResponse.toString())
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Result.failure(
                 PlanValidationException(
@@ -199,16 +246,29 @@ class LiteRtLmPlannerEngine(
         screenshotFile: File,
         targetRole: AnchorRole
     ): Result<NormalizedBox> = withContext(Dispatchers.Default) {
+        if (targetRole == AnchorRole.LOCK_PAD_CONTAINER) {
+            return@withContext Result.failure(
+                PlanValidationException(AegiraErrors.safetyBlocked("Lock keypad anchor mapping is permanently prohibited."))
+            )
+        }
         if (!screenshotFile.exists()) {
             return@withContext Result.failure(IllegalArgumentException("Screenshot missing"))
         }
-        val fallback = DeterministicMockPlanner().suggestAnchorBox(screenshotFile, targetRole)
         val modelFile = File(modelPath)
-        if (!modelFile.exists()) return@withContext fallback
+        if (!modelFile.exists()) {
+            return@withContext Result.failure(PlanValidationException(AegiraErrors.modelNotLoaded()))
+        }
 
         try {
+            currentCoroutineContext().ensureActive()
             val (engine, _) = initFastEngine()
-            activeEngine = engine
+            synchronized(lifecycleLock) {
+                if (unloaded) {
+                    runCatching { engine.close() }
+                    throw CancellationException("Planner wiped during anchor suggestion")
+                }
+                activeEngine = engine
+            }
             val rawResponse = StringBuilder()
             val fastThinkingOff = ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
             val conv = engine.createConversation(
@@ -217,31 +277,52 @@ class LiteRtLmPlannerEngine(
                     thinkingConfig = fastThinkingOff
                 )
             )
-            activeConversation = conv
+            synchronized(lifecycleLock) {
+                if (unloaded) {
+                    runCatching { conv.cancelProcess() }
+                    runCatching { conv.close() }
+                    throw CancellationException("Planner wiped before anchor inference")
+                }
+                activeConversation = conv
+            }
             conv.use { c ->
                 c.sendMessageStream(
                     text = AegiraSystemPrompt.screenshotPrompt(targetRole),
                     maxOutputToken = 120,
                     thinkingConfig = fastThinkingOff
-                ).collect { chunk -> rawResponse.append(chunk.toString()) }
+                ).collect { chunk ->
+                    currentCoroutineContext().ensureActive()
+                    rawResponse.append(chunk.toString())
+                }
             }
             activeConversation = null
-            PlanJsonParser.parseAnchorBox(rawResponse.toString()).recoverCatching {
-                fallback.getOrThrow()
-            }
-        } catch (_: Throwable) {
-            fallback
+            PlanJsonParser.parseAnchorBox(rawResponse.toString(), targetRole)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(
+                PlanValidationException(
+                    AegiraErrors.hallucinationAbort(
+                        t.message?.take(80) ?: "Anchor localization failed safely."
+                    )
+                )
+            )
         } finally {
             wipeAndUnload()
         }
     }
 
     override fun wipeAndUnload() {
+        unloaded = true
+        // Cancel native streaming first without blocking on engine close lock so cancellation never deadlocks.
         val conv = activeConversation
         activeConversation = null
         runCatching { conv?.cancelProcess() }
-        val engine = activeEngine
-        activeEngine = null
+        val engine = synchronized(lifecycleLock) {
+            val e = activeEngine
+            activeEngine = null
+            e
+        }
         runCatching { engine?.close() }
     }
 }

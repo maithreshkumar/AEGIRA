@@ -5,13 +5,28 @@ import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Arrays
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Volatile RAM-only holder for one-time emergency unlock passcodes.
- * Guarantees the CharArray is overwritten with '\0' on close() and never prints its contents.
+ * Process-local monotonic sequence generator providing a deterministic total order between
+ * incoming notification ReplyHandles and vault policy mutations without wall-clock granularity races.
+ */
+object MonotonicSequenceClock {
+    private val counter = AtomicLong(0L)
+    fun next(): Long = counter.incrementAndGet()
+}
+
+/**
+ * Volatile RAM holder for mutable sensitive character buffers.
+ * Takes direct ownership of [rawChars] without creating duplicate CharArray copies and
+ * overwrites that mutable buffer with '\u0000' on [close].
+ *
+ * Platform limitation: Android notification IPC and JVM/ART Strings are immutable; any
+ * upstream String instances remain managed in the heap until GC reclamation and cannot
+ * be reliably erased in-place by user-space Kotlin code.
  */
 class EphemeralPin(rawChars: CharArray) : Closeable {
-    private var buffer: CharArray? = rawChars.copyOf()
+    private var buffer: CharArray? = rawChars
     @Volatile
     private var cleared = false
 
@@ -48,6 +63,14 @@ class EphemeralPin(rawChars: CharArray) : Closeable {
     }
 
     override fun toString(): String = "EphemeralPin([REDACTED])"
+
+    companion object {
+        fun wipeCharArray(chars: CharArray?) {
+            if (chars != null) {
+                Arrays.fill(chars, '\u0000')
+            }
+        }
+    }
 }
 
 /**
@@ -103,17 +126,14 @@ object WakePhraseMatcher {
 }
 
 /**
- * Prevents replay floods, duplicate notifications, and rapid emergency unlock lockouts.
+ * Prevents replay floods and duplicate notification command bursts.
  */
 class ReplayAndRateLimiter(
     private val replayWindowMs: Long = 120_000L,
-    private val maxCommandsPerMinute: Int = 5,
-    private val unlockCooldownMs: Long = 10 * 60_000L
+    private val maxCommandsPerMinute: Int = 5
 ) {
     private val seenEventHashes = ConcurrentHashMap<String, Long>()
     private val recentCommandTimes = mutableListOf<Long>()
-    @Volatile
-    private var lastUnlockAttemptMs: Long = 0L
 
     @Synchronized
     fun allowCommand(eventFingerprint: String, nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -127,19 +147,6 @@ class ReplayAndRateLimiter(
         seenEventHashes[eventFingerprint] = nowMs
         recentCommandTimes.add(nowMs)
         return true
-    }
-
-    @Synchronized
-    fun remainingUnlockCooldownMinutes(nowMs: Long = System.currentTimeMillis()): Long {
-        if (lastUnlockAttemptMs == 0L) return 0L
-        val elapsed = nowMs - lastUnlockAttemptMs
-        if (elapsed >= unlockCooldownMs) return 0L
-        return ((unlockCooldownMs - elapsed) + 59_999L) / 60_000L
-    }
-
-    @Synchronized
-    fun recordUnlockAttempt(nowMs: Long = System.currentTimeMillis()) {
-        lastUnlockAttemptMs = nowMs
     }
 }
 

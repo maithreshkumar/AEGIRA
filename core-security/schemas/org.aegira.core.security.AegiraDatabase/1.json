@@ -1,0 +1,68 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "aegira_v1_historical_baseline",
+    "entities": [
+      {
+        "tableName": "trusted_contacts",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `displayNameEnc` TEXT NOT NULL, `phoneOrEmailEnc` TEXT NOT NULL, `codeWordHash` TEXT, `allowedActionsJson` TEXT NOT NULL, `canRequestEmergencyUnlock` INTEGER NOT NULL, `enabled` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {"fieldPath": "id", "columnName": "id", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "displayNameEnc", "columnName": "displayNameEnc", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "phoneOrEmailEnc", "columnName": "phoneOrEmailEnc", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "codeWordHash", "columnName": "codeWordHash", "affinity": "TEXT"},
+          {"fieldPath": "allowedActionsJson", "columnName": "allowedActionsJson", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "canRequestEmergencyUnlock", "columnName": "canRequestEmergencyUnlock", "affinity": "INTEGER", "notNull": true},
+          {"fieldPath": "enabled", "columnName": "enabled", "affinity": "INTEGER", "notNull": true}
+        ],
+        "primaryKey": {"autoGenerate": false, "columnNames": ["id"]}
+      },
+      {
+        "tableName": "icon_anchors",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `screenFingerprint` TEXT NOT NULL, `role` TEXT NOT NULL, `label` TEXT NOT NULL, `xPct` REAL NOT NULL, `yPct` REAL NOT NULL, `wPct` REAL NOT NULL, `hPct` REAL NOT NULL, `verifiedByUser` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {"fieldPath": "id", "columnName": "id", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "screenFingerprint", "columnName": "screenFingerprint", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "role", "columnName": "role", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "label", "columnName": "label", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "xPct", "columnName": "xPct", "affinity": "REAL", "notNull": true},
+          {"fieldPath": "yPct", "columnName": "yPct", "affinity": "REAL", "notNull": true},
+          {"fieldPath": "wPct", "columnName": "wPct", "affinity": "REAL", "notNull": true},
+          {"fieldPath": "hPct", "columnName": "hPct", "affinity": "REAL", "notNull": true},
+          {"fieldPath": "verifiedByUser", "columnName": "verifiedByUser", "affinity": "INTEGER", "notNull": true}
+        ],
+        "primaryKey": {"autoGenerate": false, "columnNames": ["id"]}
+      },
+      {
+        "tableName": "activity_log",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `timestampEpochMs` INTEGER NOT NULL, `sourceType` TEXT NOT NULL, `contactLabel` TEXT NOT NULL, `planSummary` TEXT NOT NULL, `stepsCompleted` INTEGER NOT NULL, `totalSteps` INTEGER NOT NULL, `outcome` TEXT NOT NULL, `errorJson` TEXT, PRIMARY KEY(`id`))",
+        "fields": [
+          {"fieldPath": "id", "columnName": "id", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "timestampEpochMs", "columnName": "timestampEpochMs", "affinity": "INTEGER", "notNull": true},
+          {"fieldPath": "sourceType", "columnName": "sourceType", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "contactLabel", "columnName": "contactLabel", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "planSummary", "columnName": "planSummary", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "stepsCompleted", "columnName": "stepsCompleted", "affinity": "INTEGER", "notNull": true},
+          {"fieldPath": "totalSteps", "columnName": "totalSteps", "affinity": "INTEGER", "notNull": true},
+          {"fieldPath": "outcome", "columnName": "outcome", "affinity": "TEXT", "notNull": true},
+          {"fieldPath": "errorJson", "columnName": "errorJson", "affinity": "TEXT"}
+        ],
+        "primaryKey": {"autoGenerate": false, "columnNames": ["id"]}
+      },
+      {
+        "tableName": "skill_config",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER NOT NULL, `configJson` TEXT NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {"fieldPath": "id", "columnName": "id", "affinity": "INTEGER", "notNull": true},
+          {"fieldPath": "configJson", "columnName": "configJson", "affinity": "TEXT", "notNull": true}
+        ],
+        "primaryKey": {"autoGenerate": false, "columnNames": ["id"]}
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'aegira_v1_historical_baseline')"
+    ]
+  }
+}

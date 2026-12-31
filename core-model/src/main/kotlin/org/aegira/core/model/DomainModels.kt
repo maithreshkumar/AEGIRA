@@ -20,8 +20,9 @@ enum class TriggerSourceType {
 
 /**
  * Sanitized command envelope handed to Layer 2 (air-gapped AI).
- * - Never contains raw notification extras, unrelated message history, or unlock PINs.
- * - Any passcode supplied by a trusted contact is scrubbed to "[PIN_REDACTED]" BEFORE this object is created.
+ * - Never contains raw notification extras, unrelated message history, authorization notes, or PINs.
+ * - Any detected passcode is scrubbed to "[PIN_REDACTED]" before this object is constructed
+ *   (Android notification IPC allocates immutable JVM Strings before arrival; see Layer 1 docs).
  */
 @Serializable
 data class CommandEnvelope(
@@ -30,9 +31,7 @@ data class CommandEnvelope(
     val trustedContactId: String,
     val requesterName: String = "",
     val sanitizedCommand: String,
-    val contactScopeNote: String = "",
     val allowedActions: Set<ActionType>,
-    val hasEphemeralUnlockToken: Boolean,
     val isPhoneCurrentlyLocked: Boolean,
     val availableAnchorRoles: Set<AnchorRole> = emptySet(),
     val timestampEpochMs: Long
@@ -54,7 +53,8 @@ data class RawTriggerEvent(
     val senderAddress: String?,
     val messageText: String,
     val receivedAtMs: Long,
-    val replyTokenId: String? = null
+    val replyTokenId: String? = null,
+    val isGroupConversation: Boolean = false
 )
 
 @Serializable
@@ -64,9 +64,13 @@ data class TrustedContact(
     val displayName: String,
     val phoneOrEmail: String,
     val hasCodeWord: Boolean,
+    /** Human-readable memo ONLY. Never enforced as an authorization policy or sent to Layer 2. */
     val permissionNote: String = "",
-    val allowedActions: Set<ActionType>,
-    val canRequestEmergencyUnlock: Boolean = false,
+    /** Granular capabilities; every capability defaults to DENIED for newly created contacts. */
+    val capabilities: Set<ContactCapability> = emptySet(),
+    /** Explicit opt-in for carrier SMS fallback when non-SMS originating RemoteInput is unavailable. */
+    val allowSmsFallback: Boolean = false,
+    val needsPermissionReview: Boolean = false,
     val enabled: Boolean = true
 )
 
@@ -152,7 +156,7 @@ data class PhoneStatusSnapshot(
     val locationAccuracyMeters: Float? = null,
     val capturedAtEpochMs: Long
 ) {
-    fun toPlainReassuranceText(): String {
+    fun toStatusText(): String {
         val batteryPart = if (isCharging) "$batteryPercent% (charging)" else "$batteryPercent%"
         val activePart = when {
             minutesSinceLastActive <= 0L -> "just now"
@@ -160,13 +164,24 @@ data class PhoneStatusSnapshot(
             else -> "$minutesSinceLastActive mins ago"
         }
         val lockPart = if (isLocked) "Locked" else "Unlocked"
-        val locPart = if (latitude != null && longitude != null) {
+        return "Battery $batteryPart | Last used $activePart | Screen $lockPart | Ringer $ringerMode"
+    }
+
+    fun toLocationText(): String =
+        if (latitude != null && longitude != null) {
             val acc = locationAccuracyMeters?.toInt()?.let { " (±${it}m)" } ?: ""
             "Location: %.5f, %.5f%s".format(latitude, longitude, acc)
         } else {
             "Location: unavailable right now"
         }
-        return "AEGIRA status: Battery $batteryPart | Last used $activePart | Screen $lockPart | Ringer $ringerMode | $locPart"
+
+    fun toAuthorizedText(includeStatus: Boolean, includeLocation: Boolean): String? {
+        if (!includeStatus && !includeLocation) return null
+        return when {
+            includeStatus && includeLocation -> "AEGIRA status: ${toStatusText()} | ${toLocationText()}"
+            includeStatus -> "AEGIRA status: ${toStatusText()}"
+            else -> "AEGIRA ${toLocationText().replaceFirstChar { it.lowercase() }}"
+        }
     }
 }
 
@@ -207,9 +222,27 @@ data class SkillConfig(
     val mobileDataEnabled: Boolean = true,
     val statusAndLocationEnabled: Boolean = true,
     val callingAndNavigationEnabled: Boolean = true,
-    val emergencyUnlockEnabled: Boolean = false,
+    val messagingEnabled: Boolean = false,
+    val emergencyAccessEnabled: Boolean = false,
     val idleGraceSeconds: Int = 45,
     val wakeAliases: List<String> = listOf("aegira", "ajeera", "ajira"),
     val useMockPlannerUntilModelImported: Boolean = true,
     val darkThemeEnabled: Boolean = false
-)
+) {
+    fun enabledCapabilities(): Set<ContactCapability> = buildSet {
+        if (flashlightEnabled) add(ContactCapability.TOGGLE_FLASHLIGHT)
+        if (mobileDataEnabled) add(ContactCapability.TOGGLE_MOBILE_DATA)
+        if (statusAndLocationEnabled) {
+            add(ContactCapability.READ_PHONE_STATUS)
+            add(ContactCapability.SHARE_LOCATION)
+        }
+        if (callingAndNavigationEnabled) {
+            add(ContactCapability.OPEN_APPLICATIONS)
+            add(ContactCapability.NAVIGATE_APPLICATIONS)
+            add(ContactCapability.SEARCH_CONTACTS)
+            add(ContactCapability.INITIATE_CALLS)
+        }
+        if (messagingEnabled) add(ContactCapability.SEND_MESSAGES)
+        if (emergencyAccessEnabled) add(ContactCapability.EMERGENCY_ACCESS)
+    }
+}

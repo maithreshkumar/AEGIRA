@@ -1,0 +1,415 @@
+package org.aegira.layer1.gate
+
+import android.app.Notification
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.util.Base64
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.runBlocking
+import org.aegira.core.model.ActionType
+import org.aegira.core.model.AegiraErrorCode
+import org.aegira.core.model.AegiraErrors
+import org.aegira.core.model.ContactCapability
+import org.aegira.core.model.PermissionPolicy
+import org.aegira.core.model.RawTriggerEvent
+import org.aegira.core.model.SkillConfig
+import org.aegira.core.model.TriggerSourceType
+import org.aegira.core.model.TrustedContact
+import org.aegira.core.security.AegiraDatabase
+import org.aegira.core.security.AegiraVaultRepository
+import org.aegira.core.security.KeystoreCipher
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
+
+private class Layer1TestCipher : KeystoreCipher("l1_test") {
+    private val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+    private val rng = SecureRandom()
+
+    override fun encrypt(plainText: String): String {
+        if (plainText.isEmpty()) return ""
+        val iv = ByteArray(12).also { rng.nextBytes(it) }
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        return Base64.encodeToString(iv + c.doFinal(plainText.toByteArray()), Base64.NO_WRAP)
+    }
+
+    override fun decrypt(encoded: String): String {
+        if (encoded.isEmpty()) return ""
+        val raw = Base64.decode(encoded, Base64.NO_WRAP)
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOfRange(0, 12)))
+        return String(c.doFinal(raw.copyOfRange(12, raw.size)))
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [35])
+class Layer1GateProcessorPolicyTest {
+
+    private lateinit var db: AegiraDatabase
+    private lateinit var vault: AegiraVaultRepository
+    private lateinit var processor: Layer1GateProcessor
+
+    @Before
+    fun setup() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        db = Room.inMemoryDatabaseBuilder(ctx, AegiraDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        vault = AegiraVaultRepository(db, Layer1TestCipher())
+        processor = Layer1GateProcessor(ctx, vault)
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    private fun smsEvent(msg: String, id: String = "evt-1") = RawTriggerEvent(
+        eventId = id,
+        packageName = "com.google.android.apps.messaging",
+        sourceType = TriggerSourceType.NOTIFICATION_SMS,
+        senderDisplay = "Mother",
+        senderAddress = "+919876543210",
+        messageText = msg,
+        receivedAtMs = System.currentTimeMillis()
+    )
+
+    @Test
+    fun newContactWithDefaultDeniedCapabilitiesCannotExecute() = runBlocking {
+        vault.saveContact(
+            TrustedContact(
+                id = "c1",
+                contactLookupKey = "k1",
+                displayName = "Mother",
+                phoneOrEmail = "+919876543210",
+                hasCodeWord = false
+            ),
+            plainCodeWord = null
+        )
+        val decision = processor.evaluate(smsEvent("Hey AEGIRA turn on flashlight"), bypassIdleCheck = true, isLockedOverride = false)
+        assertTrue(decision is GateDecision.Rejected)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, (decision as GateDecision.Rejected).error.code)
+    }
+
+    @Test
+    fun unlockRequestIsRejectedAndPinRedactedImmediately() = runBlocking {
+        vault.saveContact(
+            TrustedContact(
+                id = "c1",
+                contactLookupKey = "k1",
+                displayName = "Mother",
+                phoneOrEmail = "+919876543210",
+                hasCodeWord = true,
+                capabilities = ContactCapability.entries.toSet()
+            ),
+            plainCodeWord = "lotus"
+        )
+        vault.saveSkillConfig(SkillConfig(emergencyAccessEnabled = true))
+
+        val decision = processor.evaluate(
+            smsEvent("Hey AEGIRA lotus unlock phone with pin 4829"),
+            bypassIdleCheck = true,
+            isLockedOverride = true
+        )
+        assertTrue(decision is GateDecision.Rejected)
+        assertEquals(AegiraErrorCode.UNLOCK_OS_RESTRICTED, (decision as GateDecision.Rejected).error.code)
+    }
+
+    @Test
+    fun lockedEmergencyAccessRequiresCodeWordAndDoesNotImplicitlyGrantOtherCapabilities() = runBlocking {
+        val mom = TrustedContact(
+            id = "c1",
+            contactLookupKey = "k1",
+            displayName = "Mother",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = true,
+            capabilities = setOf(
+                ContactCapability.EMERGENCY_ACCESS,
+                ContactCapability.TOGGLE_FLASHLIGHT,
+                ContactCapability.INITIATE_CALLS
+            )
+        )
+        vault.saveContact(mom, plainCodeWord = "lotus")
+        vault.saveSkillConfig(SkillConfig(flashlightEnabled = true, callingAndNavigationEnabled = true, emergencyAccessEnabled = true))
+
+        // Missing code word while locked -> rejected
+        val missingCode = processor.evaluate(
+            smsEvent("Hey AEGIRA turn on flashlight", id = "e1"),
+            bypassIdleCheck = true,
+            isLockedOverride = true
+        )
+        assertTrue(missingCode is GateDecision.Rejected)
+        assertEquals(AegiraErrorCode.INVALID_CODE_WORD, (missingCode as GateDecision.Rejected).error.code)
+
+        // Valid code word while locked -> flashlight only (not calls, not status/location, not mobile data)
+        val passed = processor.evaluate(
+            smsEvent("Hey AEGIRA lotus turn on flashlight", id = "e2"),
+            bypassIdleCheck = true,
+            isLockedOverride = true
+        )
+        assertTrue(passed is GateDecision.Passed)
+        val allowed = (passed as GateDecision.Passed).envelope.allowedActions
+        assertTrue(ActionType.TOGGLE_FLASHLIGHT in allowed)
+        assertTrue(ActionType.VERIFY_STATE in allowed)
+        assertTrue(ActionType.ABORT in allowed)
+        assertFalse(ActionType.CALL_CONTACT in allowed)
+        assertFalse(ActionType.GET_STATUS_SNAPSHOT in allowed)
+        assertFalse(ActionType.SHARE_LOCATION_TO_REQUESTER in allowed)
+        assertFalse(ActionType.OPEN_QUICK_SETTINGS in allowed)
+        assertFalse(ActionType.TAP_ANCHOR in allowed)
+    }
+
+    @Test
+    fun globalDenialOverridesContactGrantInGateProcessor() = runBlocking {
+        vault.saveContact(
+            TrustedContact(
+                id = "c1",
+                contactLookupKey = "k1",
+                displayName = "Mother",
+                phoneOrEmail = "+919876543210",
+                hasCodeWord = false,
+                capabilities = setOf(ContactCapability.TOGGLE_MOBILE_DATA)
+            ),
+            plainCodeWord = null
+        )
+        vault.saveSkillConfig(SkillConfig(mobileDataEnabled = false))
+
+        val decision = processor.evaluate(
+            smsEvent("Hey AEGIRA turn on mobile data"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertTrue(decision is GateDecision.Rejected)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, (decision as GateDecision.Rejected).error.code)
+    }
+
+    @Test
+    fun gateRejectsNumericOnlyQuotedGroupAndUnverifiedSendersAndRedactsBeforePlanner() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val mom = TrustedContact(
+            id = "c1",
+            contactLookupKey = "k1",
+            displayName = "Mother",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.INITIATE_CALLS)
+        )
+        vault.saveContact(mom, plainCodeWord = null)
+        vault.saveSkillConfig(SkillConfig(flashlightEnabled = true, callingAndNavigationEnabled = true))
+
+        // Group conversation drops and discards any reply handle
+        val dummyAction = dummyReplyAction(ctx)
+        val groupEvt = RawTriggerEvent(
+            eventId = "grp-1",
+            packageName = "com.whatsapp",
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            senderDisplay = "Mother",
+            senderAddress = "+919876543210",
+            messageText = "Hey AEGIRA turn on flashlight",
+            receivedAtMs = System.currentTimeMillis(),
+            replyTokenId = "tok-grp",
+            isGroupConversation = true
+        )
+        TriggerEventBus.emit(groupEvt, dummyAction)
+        assertFalse(TriggerEventBus.hasReplyHandle("tok-grp"))
+        val groupRes = processor.evaluate(groupEvt, bypassIdleCheck = true, isLockedOverride = false)
+        assertEquals(GateDecision.SilentDrop(SilentDropReason.GROUP_CONVERSATION), groupRes)
+
+        // Quoted or forwarded wake phrase must not activate
+        val quotedRes = processor.evaluate(
+            smsEvent("> Hey AEGIRA turn on flashlight", id = "q1"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertEquals(GateDecision.SilentDrop(SilentDropReason.QUOTED_OR_FORWARDED), quotedRes)
+
+        // Display name only (no address, no codeword) on external SMS/chat notification is dropped & handle invalidated
+        val spoofEvt = RawTriggerEvent(
+            eventId = "spoof-1",
+            packageName = "com.whatsapp",
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            senderDisplay = "Mother",
+            senderAddress = null,
+            messageText = "Hey AEGIRA turn on flashlight",
+            receivedAtMs = System.currentTimeMillis(),
+            replyTokenId = "tok-spoof"
+        )
+        TriggerEventBus.emit(spoofEvt, dummyAction)
+        val spoofRes = processor.evaluate(spoofEvt, bypassIdleCheck = true, isLockedOverride = false)
+        assertEquals(GateDecision.SilentDrop(SilentDropReason.CONTACT_MISMATCH), spoofRes)
+        assertFalse(TriggerEventBus.hasReplyHandle("tok-spoof"))
+
+        // Numeric-only command rejected cleanly
+        val numRes = processor.evaluate(
+            smsEvent("Hey AEGIRA 4829", id = "num-1"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertTrue(numRes is GateDecision.Rejected)
+        assertEquals(AegiraErrorCode.UNLOCK_OS_RESTRICTED, (numRes as GateDecision.Rejected).error.code)
+
+        // Call with legitimate 10-digit number is preserved into sanitizedCommand; suspicious 4-8 digits in non-call command scrubbed
+        val callPass = processor.evaluate(
+            smsEvent("Hey AEGIRA call 9876543210", id = "call-1"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertTrue(callPass is GateDecision.Passed)
+        assertEquals("call 9876543210", (callPass as GateDecision.Passed).envelope.sanitizedCommand)
+
+        val scrubbedPass = processor.evaluate(
+            smsEvent("Hey AEGIRA turn on flashlight 4829", id = "scrub-1"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertTrue(scrubbedPass is GateDecision.Passed)
+        val scrubbedCmd = (scrubbedPass as GateDecision.Passed).envelope.sanitizedCommand
+        assertFalse(scrubbedCmd.contains("4829"))
+        assertTrue(scrubbedCmd.contains("[PIN_REDACTED]"))
+    }
+
+    @Test
+    fun deterministicResponderEnforcesRemoteInputPreferenceSmsFallbackOptInAndSafeFailures() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        TriggerEventBus.clearAllReplyHandles()
+
+        var remoteCalls = 0
+        var smsCalls = 0
+        var lastSmsBody = ""
+        var remoteShouldSucceed = true
+        val responder = DeterministicResponder(
+            context = ctx,
+            remoteInputDispatcher = { _, _ ->
+                remoteCalls++
+                remoteShouldSucceed
+            },
+            smsDispatcher = { _, body ->
+                smsCalls++
+                lastSmsBody = body
+                true
+            }
+        )
+
+        val dummyAction = dummyReplyAction(ctx)
+        val baseAuthNoSms = PermissionPolicy.authorize(
+            contactCapabilities = setOf(ContactCapability.READ_PHONE_STATUS, ContactCapability.SEND_MESSAGES),
+            globalCapabilities = SkillConfig(statusAndLocationEnabled = true, messagingEnabled = true).enabledCapabilities(),
+            isDeviceLocked = false,
+            contactAllowSmsFallback = false
+        )
+        val baseAuthWithSms = PermissionPolicy.authorize(
+            contactCapabilities = setOf(ContactCapability.READ_PHONE_STATUS, ContactCapability.SEND_MESSAGES),
+            globalCapabilities = SkillConfig(statusAndLocationEnabled = true, messagingEnabled = true).enabledCapabilities(),
+            isDeviceLocked = false,
+            contactAllowSmsFallback = true
+        )
+
+        val now = System.currentTimeMillis()
+        // 1. RemoteInput preferred for chat when handle valid -> SMS never touched
+        val tok1 = "tok-chat-ok"
+        TriggerEventBus.emit(
+            RawTriggerEvent("e1", "com.whatsapp", TriggerSourceType.NOTIFICATION_CHAT, "Mom", "+919876543210", "status", now, tok1),
+            dummyAction
+        )
+        val r1 = responder.sendAuthorizedReply(
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            replyTokenId = tok1,
+            fallbackPhoneNumber = "+919876543210",
+            messageText = "AEGIRA status: Battery 90%",
+            liveAuthCheck = { baseAuthNoSms }
+        )
+        assertTrue(r1 is ReplyDispatchResult.SentRemoteInput)
+        assertEquals(1, remoteCalls)
+        assertEquals(0, smsCalls)
+        assertFalse(TriggerEventBus.hasReplyHandle(tok1))
+
+        // 2. RemoteInput unavailable on chat + allowSmsFallback=false -> withheld, 0 SMS
+        val r2 = responder.sendAuthorizedReply(
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            replyTokenId = null,
+            fallbackPhoneNumber = "+919876543210",
+            messageText = "status",
+            liveAuthCheck = { baseAuthNoSms }
+        )
+        assertTrue(r2 is ReplyDispatchResult.Withheld)
+        assertEquals(0, smsCalls)
+
+        // 3. RemoteInput failure + allowSmsFallback=false -> NO silent SMS fallback
+        val tokFail = "tok-chat-fail"
+        remoteShouldSucceed = false
+        TriggerEventBus.emit(
+            RawTriggerEvent("e2", "com.whatsapp", TriggerSourceType.NOTIFICATION_CHAT, "Mom", "+919876543210", "status", now, tokFail),
+            dummyAction
+        )
+        val r3 = responder.sendAuthorizedReply(
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            replyTokenId = tokFail,
+            fallbackPhoneNumber = "+919876543210",
+            messageText = "status",
+            liveAuthCheck = { baseAuthNoSms }
+        )
+        assertTrue(r3 is ReplyDispatchResult.Withheld)
+        assertEquals(0, smsCalls)
+
+        // 4. RemoteInput failure + allowSmsFallback=true + verified sender + SEND_MESSAGES + failureError -> sends strictly safe failure line
+        val tokFallback = "tok-chat-fallback"
+        TriggerEventBus.emit(
+            RawTriggerEvent("e3", "com.whatsapp", TriggerSourceType.NOTIFICATION_CHAT, "Mom", "+919876543210", "status", now, tokFallback),
+            dummyAction
+        )
+        val err = AegiraErrors.targetNotFound("Mobile Data")
+        val r4 = responder.sendAuthorizedReply(
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            replyTokenId = tokFallback,
+            fallbackPhoneNumber = "+919876543210",
+            messageText = "UNSAFE_EXTRA_STATUS_OR_LOCATION",
+            senderIdentityVerified = true,
+            liveAuthCheck = { baseAuthWithSms },
+            failureError = err
+        )
+        assertTrue(r4 is ReplyDispatchResult.SentCarrierSms)
+        assertEquals(1, smsCalls)
+        assertEquals("AEGIRA: ${err.line1}", lastSmsBody)
+
+        // 5. Group conversation or revoked live auth -> withheld cleanly with zero dispatches
+        val rGroup = responder.sendAuthorizedReply(
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            replyTokenId = null,
+            fallbackPhoneNumber = "+919876543210",
+            messageText = "hello",
+            isGroupConversation = true,
+            liveAuthCheck = { baseAuthWithSms }
+        )
+        assertTrue(rGroup is ReplyDispatchResult.Withheld)
+
+        val rRevoked = responder.sendAuthorizedReply(
+            sourceType = TriggerSourceType.NOTIFICATION_SMS,
+            replyTokenId = null,
+            fallbackPhoneNumber = "+919876543210",
+            messageText = "hello",
+            liveAuthCheck = { null }
+        )
+        assertTrue(rRevoked is ReplyDispatchResult.Withheld)
+        assertEquals(1, smsCalls)
+    }
+
+    private fun dummyReplyAction(ctx: Context): Notification.Action {
+        val pi = PendingIntent.getActivity(ctx, 0, Intent(), PendingIntent.FLAG_IMMUTABLE)
+        val ri = android.app.RemoteInput.Builder("reply_key").setLabel("Reply").build()
+        return Notification.Action.Builder(null, "Reply", pi).addRemoteInput(ri).build()
+    }
+}

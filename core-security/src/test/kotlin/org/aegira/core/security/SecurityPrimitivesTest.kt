@@ -32,7 +32,7 @@ class SecurityPrimitivesTest {
     }
 
     @Test
-    fun ephemeralPinZeroesCharArrayAndRedactsToString() {
+    fun ephemeralPinOwnsAndZeroesCallerCharArrayWithoutCopy() {
         val raw = "4829".toCharArray()
         val pin = EphemeralPin(raw)
         assertEquals("EphemeralPin([REDACTED])", pin.toString())
@@ -40,16 +40,19 @@ class SecurityPrimitivesTest {
         var capturedRef: CharArray? = null
         val result = pin.useChars { chars ->
             capturedRef = chars
+            assertTrue(chars === raw)
             String(chars)
         }
         assertEquals("4829", result)
         assertTrue(pin.isCleared)
         assertTrue(capturedRef!!.all { it == '\u0000' })
+        assertTrue(raw.all { it == '\u0000' })
     }
 
     @Test
     fun ephemeralPinZeroesEvenOnException() {
-        val pin = EphemeralPin("1234".toCharArray())
+        val raw = "1234".toCharArray()
+        val pin = EphemeralPin(raw)
         var captured: CharArray? = null
         runCatching {
             pin.useChars { chars ->
@@ -59,6 +62,7 @@ class SecurityPrimitivesTest {
         }
         assertTrue(pin.isCleared)
         assertTrue(captured!!.all { it == '\u0000' })
+        assertTrue(raw.all { it == '\u0000' })
     }
 
     @Test
@@ -73,16 +77,11 @@ class SecurityPrimitivesTest {
     }
 
     @Test
-    fun replayLimiterBlocksDuplicatesAndTracksUnlockCooldown() {
-        val limiter = ReplayAndRateLimiter(replayWindowMs = 60_000L, maxCommandsPerMinute = 2, unlockCooldownMs = 600_000L)
+    fun replayLimiterBlocksDuplicatesAndFloodRate() {
+        val limiter = ReplayAndRateLimiter(replayWindowMs = 60_000L, maxCommandsPerMinute = 2)
         assertTrue(limiter.allowCommand("evt1", nowMs = 1_000L))
         assertFalse(limiter.allowCommand("evt1", nowMs = 2_000L))
         assertTrue(limiter.allowCommand("evt2", nowMs = 3_000L))
         assertFalse(limiter.allowCommand("evt3", nowMs = 4_000L))
-
-        assertEquals(0L, limiter.remainingUnlockCooldownMinutes(10_000L))
-        limiter.recordUnlockAttempt(10_000L)
-        assertEquals(10L, limiter.remainingUnlockCooldownMinutes(10_000L))
-        assertEquals(0L, limiter.remainingUnlockCooldownMinutes(610_000L))
     }
 }

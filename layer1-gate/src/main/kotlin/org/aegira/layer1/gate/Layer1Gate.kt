@@ -10,22 +10,29 @@ import android.location.LocationManager
 import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.PowerManager
+import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.telephony.SmsManager
-import androidx.core.app.RemoteInput
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import org.aegira.core.model.ActionType
+import org.aegira.core.model.AegiraError
+import org.aegira.core.model.AegiraErrors
 import org.aegira.core.model.CommandInputSource
+import org.aegira.core.model.EffectiveAuthorization
+import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.PhoneStatusSnapshot
 import org.aegira.core.model.PresenceState
 import org.aegira.core.model.RawTriggerEvent
+import org.aegira.core.model.ReplyTransport
 import org.aegira.core.model.TriggerSourceType
 import org.aegira.core.model.TrustedContact
 import org.aegira.core.security.EphemeralPin
 import org.aegira.core.security.InputSanitizer
+import org.aegira.core.security.MonotonicSequenceClock
+import org.aegira.core.security.RedLinePolicy
 import org.aegira.core.security.Sha256Verifier
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -45,24 +52,57 @@ object TriggerEventBus : CommandInputSource {
     data class ReplyHandle(
         val action: Notification.Action,
         val createdAtMs: Long,
-        val senderAddress: String?
+        val senderAddress: String?,
+        val senderDisplay: String = "",
+        val sourceType: TriggerSourceType = TriggerSourceType.NOTIFICATION_OTHER,
+        val isGroupConversation: Boolean = false,
+        val createdSeq: Long = MonotonicSequenceClock.next()
     )
 
     fun emit(event: RawTriggerEvent, replyAction: Notification.Action? = null) {
-        if (replyAction != null && event.replyTokenId != null) {
+        val tokenId = event.replyTokenId
+        val canStoreHandle = replyAction != null && tokenId != null && !event.isGroupConversation
+        if (canStoreHandle) {
             pruneOldReplies()
-            replyHandles[event.replyTokenId!!] = ReplyHandle(
+            replyHandles[tokenId] = ReplyHandle(
                 action = replyAction,
                 createdAtMs = event.receivedAtMs,
-                senderAddress = event.senderAddress
+                senderAddress = event.senderAddress,
+                senderDisplay = event.senderDisplay,
+                sourceType = event.sourceType,
+                isGroupConversation = false,
+                createdSeq = MonotonicSequenceClock.next()
             )
         }
-        _events.tryEmit(event)
+        if (!_events.tryEmit(event) && canStoreHandle) {
+            replyHandles.remove(tokenId)
+        }
     }
 
     fun consumeReplyHandle(tokenId: String): ReplyHandle? {
         pruneOldReplies()
         return replyHandles.remove(tokenId)
+    }
+
+    fun invalidateReplyHandle(tokenId: String?) {
+        if (tokenId != null) {
+            replyHandles.remove(tokenId)
+        }
+    }
+
+    fun invalidateHandlesUpToSeq(cutoffSeq: Long) {
+        if (cutoffSeq <= 0L) return
+        replyHandles.entries.removeIf { it.value.createdSeq <= cutoffSeq }
+    }
+
+    fun hasReplyHandle(tokenId: String?): Boolean {
+        if (tokenId == null) return false
+        pruneOldReplies()
+        return replyHandles.containsKey(tokenId)
+    }
+
+    fun clearAllReplyHandles() {
+        replyHandles.clear()
     }
 
     private fun pruneOldReplies(nowMs: Long = System.currentTimeMillis()) {
@@ -113,94 +153,285 @@ object PresenceMonitor {
 }
 
 /**
- * Zero-Knowledge PIN / Passcode Extractor.
- * Extracts any explicit one-time passcode from a trusted message into a volatile [EphemeralPin]
- * and replaces it with "[PIN_REDACTED]" BEFORE Layer 2 (the AI) ever sees the string.
+ * Defensive PIN / Passcode Scrubber.
+ * Detects and redacts explicit credentials, multiple PINs, spaced/alphanumeric passcodes,
+ * numeric-only commands, and suspicious 4-8 digit tokens (preserving legitimate call phone numbers),
+ * wiping temporary mutable [CharArray] working buffers immediately inside Layer 1 via [EphemeralPin].
+ *
+ * Platform limitation: Android notification IPC and Kotlin/JVM Strings allocate immutable String
+ * instances upstream that cannot be reliably erased in-place before GC; this scrubber prevents
+ * sensitive content from entering CommandEnvelope, Layer 2 prompts, Layer 3 actions, logs, or UI.
  */
 object PinRedactor {
     data class RedactionResult(
         val redactedCommand: String,
-        val ephemeralPin: EphemeralPin?,
+        val pinWasDetectedAndWiped: Boolean,
         val unlockExplicitlyRequested: Boolean
     )
 
-    private val pinRegex = Regex(
-        "(?:password|passcode|pin|code|unlock\\s+with|pass)\\s*(?:is|:|=)?\\s*([0-9]{4,12})",
+    private val keywordCredentialRegex = Regex(
+        "(?:password|passphrase|passcode|pass\\s*code|pass\\s*key|pin|unlock\\s+(?:with|code|pin)|pass)\\s*(?:is|:|=)?\\s*([0-9](?:[\\s-]*[0-9]){3,11}|[A-Za-z0-9@#\$%^&*!._-]*\\d[A-Za-z0-9@#\$%^&*!._-]{2,23}|[A-Za-z0-9@#\$%^&*!._-]{4,24})",
         RegexOption.IGNORE_CASE
     )
+    private val plainPasswordOnlyWordCheck = Regex("^[a-z]{4,}$", RegexOption.IGNORE_CASE)
+    private val explicitPassLabelRegex = Regex("^pass$", RegexOption.IGNORE_CASE)
     private val unlockKeywordRegex = Regex(
-        "\\b(unlock|open\\s+(?:the\\s+)?phone|open\\s+screen)\\b",
+        "\\b(unlock|open\\s+(?:the\\s+)?phone|open\\s+(?:the\\s+)?lock\\s*screen|open\\s+screen)\\b",
         RegexOption.IGNORE_CASE
     )
+    private val numericOnlyCommandRegex = Regex("^[\\s-]*[0-9](?:[\\s-]*[0-9]){3,11}[\\s,.!?]*$")
+    private val suspiciousDigitRunRegex = Regex("(?<!\\+)\\b([0-9](?:[\\s-]*[0-9]){3,7})\\b")
+    private val formattedPhoneRegex = Regex("(\\+?[0-9][0-9\\s-]{6,}[0-9])")
+    private val callContextRegex = Regex("\\b(?:call|dial|ring|phone|number)\\b", RegexOption.IGNORE_CASE)
 
-    fun extractAndRedact(sanitizedCommand: String): RedactionResult {
-        val unlockRequested = unlockKeywordRegex.containsMatchIn(sanitizedCommand)
-        val pinMatch = pinRegex.find(sanitizedCommand) ?: return RedactionResult(
-            redactedCommand = sanitizedCommand,
-            ephemeralPin = null,
-            unlockExplicitlyRequested = unlockRequested
-        )
+    fun extractAndRedact(
+        sanitizedCommand: String,
+        allowPhoneNumberForCall: Boolean = true
+    ): RedactionResult {
+        val trimmed = sanitizedCommand.trim()
+        val unlockRequested = unlockKeywordRegex.containsMatchIn(trimmed)
+        val numericOnly = numericOnlyCommandRegex.matches(trimmed)
 
-        val pinGroup = pinMatch.groups[1] ?: return RedactionResult(
-            redactedCommand = sanitizedCommand,
-            ephemeralPin = null,
-            unlockExplicitlyRequested = unlockRequested
-        )
+        val spansToRedact = mutableListOf<IntRange>()
 
-        val pinChars = pinGroup.value.toCharArray()
-        val scrubbed = buildString {
-            append(sanitizedCommand.substring(0, pinGroup.range.first))
-            append("[PIN_REDACTED]")
-            append(sanitizedCommand.substring(pinGroup.range.last + 1))
+        // 1. Collect ALL keyworded PIN / password / passcode matches (multiple allowed).
+        for (match in keywordCredentialRegex.findAll(trimmed)) {
+            val group = match.groups[1] ?: continue
+            val matchedKeyword = trimmed.substring(match.range.first, group.range.first).trim()
+            val candidateLen = group.range.last - group.range.first + 1
+            if (candidateLen < 4) continue
+            // Avoid false-positive on casual English "pass <word>" when there are no digits/symbols.
+            val candidateSlice = trimmed.subSequence(group.range.first, group.range.last + 1)
+            val isBareLetters = plainPasswordOnlyWordCheck.matches(candidateSlice)
+            if (isBareLetters && explicitPassLabelRegex.matches(matchedKeyword.substringBefore(' ').trim())) {
+                continue
+            }
+            if (group.range !in spansToRedact) {
+                spansToRedact += group.range
+            }
         }
+
+        // 2. Numeric-only command (e.g. "4829" or "4 8 2 9") is treated as suspected PIN -> reject & wipe.
+        if (numericOnly) {
+            val fullSpan = 0 until trimmed.length
+            if (spansToRedact.isEmpty()) spansToRedact += fullSpan
+        }
+
+        // 3. Identify legitimate phone numbers in authorized call requests so we don't corrupt them.
+        val callCommand = allowPhoneNumberForCall && callContextRegex.containsMatchIn(trimmed)
+        val exemptPhoneRanges = mutableListOf<IntRange>()
+        if (!unlockRequested && !numericOnly) {
+            for (phoneMatch in formattedPhoneRegex.findAll(trimmed)) {
+                val range = phoneMatch.range
+                var digitCount = 0
+                for (idx in range) {
+                    if (trimmed[idx].isDigit()) digitCount++
+                }
+                val startsWithPlus = trimmed[range.first] == '+'
+                if (digitCount >= 9 || startsWithPlus || (callCommand && digitCount in 7..15)) {
+                    exemptPhoneRanges += range
+                }
+            }
+        }
+
+        // 4. Collect suspicious standalone 4-8 digit tokens (or all digit runs if unlock requested).
+        var suspiciousDigitScrubbed = false
+        for (digitMatch in suspiciousDigitRunRegex.findAll(trimmed)) {
+            val range = digitMatch.groups[1]?.range ?: digitMatch.range
+            val insideExemptPhone = exemptPhoneRanges.any { exempt ->
+                range.first >= exempt.first && range.last <= exempt.last
+            }
+            val alreadyCovered = spansToRedact.any { existing ->
+                !(range.last < existing.first || range.first > existing.last)
+            }
+            if (!insideExemptPhone && !alreadyCovered) {
+                var digitsOnly = 0
+                for (idx in range) if (trimmed[idx].isDigit()) digitsOnly++
+                if (digitsOnly in 4..8) {
+                    spansToRedact += range
+                    suspiciousDigitScrubbed = true
+                }
+            }
+        }
+
+        val mergedSpans = mergeOverlappingRanges(spansToRedact)
+        val explicitCredentialDetected = numericOnly || mergedSpans.any { span ->
+            keywordCredentialRegex.findAll(trimmed).any { kw ->
+                val g = kw.groups[1]?.range ?: return@any false
+                span.first == g.first && span.last == g.last
+            }
+        } || (unlockRequested && suspiciousDigitScrubbed)
+
+        if (mergedSpans.isEmpty()) {
+            return RedactionResult(
+                redactedCommand = trimmed,
+                pinWasDetectedAndWiped = false,
+                unlockExplicitlyRequested = unlockRequested
+            )
+        }
+
+        // Copy each extracted segment directly into a mutable CharArray without allocating
+        // intermediate MatchGroup String values, then wipe immediately via EphemeralPin ownership.
+        var anyWiped = false
+        for (span in mergedSpans) {
+            val len = (span.last - span.first + 1).coerceAtLeast(0)
+            if (len > 0) {
+                val buf = CharArray(len)
+                for (i in 0 until len) {
+                    buf[i] = trimmed[span.first + i]
+                }
+                val ephemeral = EphemeralPin(buf)
+                try {
+                    ephemeral.close()
+                    if (ephemeral.isCleared) anyWiped = true
+                } finally {
+                    ephemeral.close()
+                }
+            }
+        }
+
+        val scrubbed = buildString {
+            var cursor = 0
+            for (span in mergedSpans) {
+                if (span.first > cursor) append(trimmed, cursor, span.first)
+                append("[PIN_REDACTED]")
+                cursor = span.last + 1
+            }
+            if (cursor < trimmed.length) append(trimmed, cursor, trimmed.length)
+        }.replace(Regex("\\s+"), " ").trim()
+
         return RedactionResult(
             redactedCommand = scrubbed,
-            ephemeralPin = EphemeralPin(pinChars),
-            unlockExplicitlyRequested = true
+            pinWasDetectedAndWiped = anyWiped || explicitCredentialDetected,
+            unlockExplicitlyRequested = unlockRequested || explicitCredentialDetected
         )
+    }
+
+    private fun mergeOverlappingRanges(ranges: List<IntRange>): List<IntRange> {
+        if (ranges.isEmpty()) return emptyList()
+        val sorted = ranges.sortedWith(compareBy<IntRange> { it.first }.thenBy { it.last })
+        val merged = mutableListOf<IntRange>()
+        var current = sorted.first()
+        for (next in sorted.drop(1)) {
+            if (next.first <= current.last + 1) {
+                current = current.first..maxOf(current.last, next.last)
+            } else {
+                merged += current
+                current = next
+            }
+        }
+        merged += current
+        return merged
+    }
+}
+
+/**
+ * Checks quoted or forwarded message wrappers that must NEVER activate wake-phrase execution.
+ */
+object QuotedMessageGuard {
+    private val quotedStartRegex = Regex(
+        "^[\\s]*([>\"'«»“”‘’|]|(?:fwd|fw|forwarded|begin\\s+forwarded\\s+message|---+\\s*forwarded\\s+message|re\\s*:))",
+        RegexOption.IGNORE_CASE
+    )
+    private val wroteReplyRegex = Regex("^\\s*on\\s+.{3,60}\\s+wrote\\s*:", RegexOption.IGNORE_CASE)
+
+    fun isQuotedOrForwarded(rawText: String, sanitizedText: String): Boolean {
+        val rawFirstLine = rawText.trimStart().lineSequence().firstOrNull().orEmpty()
+        return quotedStartRegex.containsMatchIn(rawFirstLine) ||
+            quotedStartRegex.containsMatchIn(sanitizedText.trimStart()) ||
+            wroteReplyRegex.containsMatchIn(rawFirstLine) ||
+            wroteReplyRegex.containsMatchIn(sanitizedText.trimStart())
     }
 }
 
 /**
  * Matches incoming notification sender against Trusted People Allowlist + optional code word.
- * Defends against spoofed email / chat display names.
+ * Strict sender identity verification:
+ * - Never trusts a display name alone for external notifications without verified address metadata
+ *   OR a verified secret code word.
+ * - Rejects contradictory sender address vs. display metadata.
+ * - Enforces code word for email contacts and unverified addresses.
  */
 object ContactMatcher {
     data class MatchResult(
         val contact: TrustedContact,
         val commandWithoutCodeWord: String,
-        val codeWordMatched: Boolean
+        val codeWordMatched: Boolean,
+        val addressVerified: Boolean
     )
+
+    private val embeddedEmailRegex = Regex("[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}", RegexOption.IGNORE_CASE)
 
     fun match(
         senderDisplay: String,
         senderAddress: String?,
         commandAfterWake: String,
-        contactsWithCodeHashes: List<Pair<TrustedContact, String?>>
+        contactsWithCodeHashes: List<Pair<TrustedContact, String?>>,
+        allowUnverifiedDisplayForDryRun: Boolean = false
     ): MatchResult? {
         val normalizedDisplay = InputSanitizer.sanitize(senderDisplay).lowercase()
         val cleanAddr = InputSanitizer.sanitize(senderAddress.orEmpty()).lowercase()
         val normalizedAddr = cleanAddr.replace(Regex("[\\s()-]"), "")
         val addrDigits = normalizedAddr.filter { it.isDigit() }
+        val embeddedEmailInDisplay = embeddedEmailRegex.find(normalizedDisplay)?.value?.lowercase()
 
-        val matched = contactsWithCodeHashes.firstOrNull { (contact, _) ->
+        var matchedEntry: Pair<TrustedContact, String?>? = null
+        var matchedAddressVerified = false
+
+        for (entry in contactsWithCodeHashes) {
+            val (contact, _) = entry
             val target = contact.phoneOrEmail.trim().lowercase()
             val normalizedTarget = target.replace(Regex("[\\s()-]"), "")
             val targetDigits = normalizedTarget.filter { it.isDigit() }
-            val nameMatch = contact.displayName.trim().lowercase() == normalizedDisplay && normalizedDisplay.isNotEmpty()
-            val emailAddrMatch = target.contains("@") && normalizedAddr == normalizedTarget && normalizedAddr.isNotEmpty()
-            val phoneAddrMatch = !target.contains("@") && addrDigits.length >= 7 && targetDigits.length >= 7 &&
-                (addrDigits.endsWith(targetDigits) || targetDigits.endsWith(addrDigits))
-            val displayContainsEmail = target.contains("@") && normalizedDisplay.contains(target)
-            emailAddrMatch || phoneAddrMatch || displayContainsEmail || (nameMatch && !target.contains("@"))
-        } ?: return null
+            val isEmailContact = target.contains("@")
 
-        val (contact, codeHash) = matched
+            val nameMatch = contact.displayName.trim().lowercase() == normalizedDisplay && normalizedDisplay.isNotEmpty()
+            val emailAddrMatch = isEmailContact && normalizedAddr == normalizedTarget && normalizedAddr.isNotEmpty()
+            val phoneAddrMatch = !isEmailContact && isPhoneMatch(cleanAddr, addrDigits, target, targetDigits)
+
+            // Reject contradictory identity metadata (e.g. senderAddress belongs to a different person,
+            // or display name embeds a conflicting email address).
+            val addressContradicts = normalizedAddr.isNotEmpty() && !(emailAddrMatch || phoneAddrMatch)
+            val embeddedEmailContradicts = embeddedEmailInDisplay != null &&
+                (!isEmailContact || embeddedEmailInDisplay != target)
+            if (addressContradicts || embeddedEmailContradicts) {
+                continue
+            }
+
+            if (isEmailContact) {
+                if (emailAddrMatch) {
+                    matchedEntry = entry
+                    matchedAddressVerified = true
+                    break
+                }
+            } else {
+                if (phoneAddrMatch) {
+                    matchedEntry = entry
+                    matchedAddressVerified = true
+                    break
+                } else if (normalizedAddr.isEmpty() && nameMatch) {
+                    matchedEntry = entry
+                    matchedAddressVerified = false
+                    break
+                }
+            }
+        }
+
+        val (contact, codeHash) = matchedEntry ?: return null
+
+        // If external sender address is absent/unverified, display name alone is NEVER sufficient unless
+        // a secret code word is configured and verified (except explicit local dry-run test mode).
+        val unverifiedExternalSender = !matchedAddressVerified && !allowUnverifiedDisplayForDryRun
+        if (unverifiedExternalSender && codeHash.isNullOrEmpty()) {
+            return null
+        }
+
         if (codeHash.isNullOrEmpty()) {
             return MatchResult(
                 contact = contact,
                 commandWithoutCodeWord = commandAfterWake,
-                codeWordMatched = false
+                codeWordMatched = false,
+                addressVerified = matchedAddressVerified
             )
         }
 
@@ -225,17 +456,34 @@ object ContactMatcher {
             commandAfterWake
         }
 
-        // Email contacts are easy to spoof by display name, so always enforce code word when configured for email.
+        // Email contacts and any unverified sender metadata MUST provide valid code word.
         val isEmailContact = contact.phoneOrEmail.contains("@")
-        if (isEmailContact && foundRange == null) {
+        if ((isEmailContact || unverifiedExternalSender) && foundRange == null) {
             return null
         }
 
         return MatchResult(
             contact = contact,
             commandWithoutCodeWord = cleanedCommand,
-            codeWordMatched = foundRange != null
+            codeWordMatched = foundRange != null,
+            addressVerified = matchedAddressVerified
         )
+    }
+
+    private fun isPhoneMatch(
+        cleanAddr: String,
+        addrDigits: String,
+        rawTarget: String,
+        targetDigits: String
+    ): Boolean {
+        if (addrDigits.length < 7 || targetDigits.length < 7) return false
+        if (addrDigits == targetDigits) return true
+        // If both include '+' country code prefixes and lengths differ with mismatched prefix, reject.
+        if (cleanAddr.startsWith("+") && rawTarget.trim().startsWith("+")) {
+            return false
+        }
+        val tailLen = minOf(addrDigits.length, targetDigits.length).coerceAtMost(10)
+        return addrDigits.takeLast(tailLen) == targetDigits.takeLast(tailLen)
     }
 }
 
@@ -244,40 +492,49 @@ object ContactMatcher {
  */
 class StatusSnapshotCollector(private val context: Context) {
     @Suppress("MissingPermission")
-    fun capture(includeLocation: Boolean): PhoneStatusSnapshot {
-        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    fun capture(includeStatus: Boolean, includeLocation: Boolean): PhoneStatusSnapshot {
+        val batteryIntent = if (includeStatus) {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } else null
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val batteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else 0
+        val batteryPct = if (includeStatus && level >= 0 && scale > 0) (level * 100) / scale else 0
         val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
+        val isCharging = includeStatus && (
+            status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            )
 
-        val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val powerManager = if (includeStatus) context.getSystemService(Context.POWER_SERVICE) as PowerManager else null
+        val keyguardManager = if (includeStatus) context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager else null
+        val audioManager = if (includeStatus) context.getSystemService(Context.AUDIO_SERVICE) as AudioManager else null
 
-        val ringerMode = when (audioManager.ringerMode) {
-            AudioManager.RINGER_MODE_SILENT -> "Silent"
-            AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
-            else -> "Ring"
-        }
+        val ringerMode = if (includeStatus && audioManager != null) {
+            when (audioManager.ringerMode) {
+                AudioManager.RINGER_MODE_SILENT -> "Silent"
+                AudioManager.RINGER_MODE_VIBRATE -> "Vibrate"
+                else -> "Ring"
+            }
+        } else "Unknown"
 
         val loc: Location? = if (includeLocation) readBestLastKnownLocation() else null
 
         return PhoneStatusSnapshot(
             batteryPercent = batteryPct,
             isCharging = isCharging,
-            isScreenOn = powerManager.isInteractive,
-            isLocked = keyguardManager.isKeyguardLocked,
+            isScreenOn = powerManager?.isInteractive ?: false,
+            isLocked = keyguardManager?.isKeyguardLocked ?: false,
             ringerMode = ringerMode,
-            minutesSinceLastActive = PresenceMonitor.minutesSinceLastActive(),
+            minutesSinceLastActive = if (includeStatus) PresenceMonitor.minutesSinceLastActive() else 0L,
             latitude = loc?.latitude,
             longitude = loc?.longitude,
             locationAccuracyMeters = loc?.accuracy,
             capturedAtEpochMs = System.currentTimeMillis()
         )
     }
+
+    fun capture(includeLocation: Boolean): PhoneStatusSnapshot =
+        capture(includeStatus = true, includeLocation = includeLocation)
 
     @Suppress("MissingPermission")
     private fun readBestLastKnownLocation(): Location? {
@@ -293,46 +550,165 @@ class StatusSnapshotCollector(private val context: Context) {
     }
 }
 
+sealed class ReplyDispatchResult {
+    data object SentRemoteInput : ReplyDispatchResult()
+    data object SentCarrierSms : ReplyDispatchResult()
+    data class Withheld(val reason: String) : ReplyDispatchResult()
+    data class SendFailed(val reason: String) : ReplyDispatchResult()
+}
+
 /**
  * Layer 1 Deterministic Responder.
- * Dispatches status/location replies via notification RemoteInput or SMS.
+ * Enforces [PermissionPolicy.resolveReplyTransport] and live authorization checks right before
+ * dispatching RemoteInput or carrier SMS. Never falls back silently to SMS without opt-in,
+ * never sends replies to group conversations, and withholds unverified/unauthorized replies.
  * The AI (Layer 2) never has access to this class, SMS, or network paths.
  */
-class DeterministicResponder(private val context: Context) {
+class DeterministicResponder(
+    private val context: Context,
+    private val remoteInputDispatcher: (Notification.Action, String) -> Boolean = { action, messageText ->
+        defaultSendRemoteInput(context, action, messageText)
+    },
+    private val smsDispatcher: (String, String) -> Boolean = { digits, messageText ->
+        defaultSendSms(context, digits, messageText)
+    }
+) {
 
-    fun sendReply(
+    suspend fun sendAuthorizedReply(
+        sourceType: TriggerSourceType,
         replyTokenId: String?,
         fallbackPhoneNumber: String?,
-        messageText: String
-    ): Boolean {
-        // 1. Try replying directly via notification inline RemoteInput (works for WhatsApp, SMS, Email apps that support reply)
-        if (replyTokenId != null) {
-            val handle = TriggerEventBus.consumeReplyHandle(replyTokenId)
-            if (handle != null) {
-                val remoteInput = handle.action.remoteInputs?.firstOrNull()
-                if (remoteInput != null && handle.action.actionIntent != null) {
-                    val sent = runCatching {
-                        val intent = Intent()
-                        val bundle = android.os.Bundle().apply {
-                            putCharSequence(remoteInput.resultKey, messageText)
-                        }
-                        android.app.RemoteInput.addResultsToIntent(
-                            handle.action.remoteInputs,
-                            intent,
-                            bundle
-                        )
-                        handle.action.actionIntent.send(context, 0, intent)
-                        true
-                    }.getOrDefault(false)
-                    if (sent) return true
-                }
-            }
+        messageText: String,
+        isGroupConversation: Boolean = false,
+        senderIdentityVerified: Boolean = true,
+        liveAuthCheck: suspend () -> EffectiveAuthorization?,
+        failureError: AegiraError? = null
+    ): ReplyDispatchResult {
+        if (isGroupConversation) {
+            TriggerEventBus.invalidateReplyHandle(replyTokenId)
+            return ReplyDispatchResult.Withheld("Group conversation replies are permanently disabled.")
+        }
+        if (sourceType == TriggerSourceType.DRY_RUN_TEST) {
+            TriggerEventBus.invalidateReplyHandle(replyTokenId)
+            return ReplyDispatchResult.Withheld("Dry-run test never dispatches external replies.")
         }
 
-        // 2. Normal SMS fallback (CRITICAL when phone has NO internet / Wi-Fi / mobile data!)
-        val digitsOnly = fallbackPhoneNumber?.filter { it.isDigit() || it == '+' }.orEmpty()
-        if (digitsOnly.length >= 7 && !fallbackPhoneNumber.orEmpty().contains("@")) {
-            return runCatching {
+        val initialAuth = liveAuthCheck()
+        if (initialAuth == null || !initialAuth.automatedReplyAuthorized) {
+            TriggerEventBus.invalidateReplyHandle(replyTokenId)
+            return ReplyDispatchResult.Withheld("Automated messaging authorization missing or revoked.")
+        }
+
+        // Failure containment: never attach cached phone status or location to failure replies.
+        val payloadText = if (failureError != null) {
+            AegiraErrors.safeFailureReplyText(failureError)
+        } else {
+            messageText
+        }
+
+        val handle = replyTokenId?.let { TriggerEventBus.consumeReplyHandle(it) }
+        if (handle != null && (handle.isGroupConversation || handle.sourceType != sourceType)) {
+            return ReplyDispatchResult.Withheld("Originating RemoteInput handle mismatched or invalid for this channel.")
+        }
+
+        val validRemoteInput = handle != null &&
+            !handle.action.remoteInputs.isNullOrEmpty() &&
+            handle.action.actionIntent != null
+
+        val transport = PermissionPolicy.resolveReplyTransport(
+            sourceType = sourceType,
+            hasOriginatingRemoteInput = validRemoteInput,
+            authorization = initialAuth
+        )
+
+        return when (transport) {
+            ReplyTransport.NONE -> ReplyDispatchResult.Withheld("No safe authorized private reply channel available.")
+            ReplyTransport.ORIGINATING_REMOTE_INPUT -> {
+                val preSendAuth = liveAuthCheck()
+                if (preSendAuth == null || !preSendAuth.automatedReplyAuthorized) {
+                    return ReplyDispatchResult.Withheld("Authorization revoked before RemoteInput dispatch.")
+                }
+                val ok = handle != null && remoteInputDispatcher(handle.action, payloadText)
+                if (ok) {
+                    ReplyDispatchResult.SentRemoteInput
+                } else {
+                    // Never fall back silently to SMS when RemoteInput fails unless ALL SMS fallback
+                    // requirements hold AND sender identity is verified AND auth revalidates live.
+                    if (!senderIdentityVerified) {
+                        return ReplyDispatchResult.Withheld("RemoteInput failed and SMS fallback requires verified sender identity.")
+                    }
+                    val preSmsAuth = liveAuthCheck()
+                    if (preSmsAuth == null || !PermissionPolicy.canFallbackToCarrierSms(sourceType, preSmsAuth)) {
+                        return ReplyDispatchResult.Withheld("RemoteInput failed and carrier SMS fallback is not authorized.")
+                    }
+                    dispatchAuthorizedSms(fallbackPhoneNumber, payloadText, senderIdentityVerified, liveAuthCheck)
+                }
+            }
+            ReplyTransport.CARRIER_SMS -> {
+                dispatchAuthorizedSms(fallbackPhoneNumber, payloadText, senderIdentityVerified, liveAuthCheck)
+            }
+        }
+    }
+
+    private suspend fun dispatchAuthorizedSms(
+        phoneNumber: String?,
+        messageText: String,
+        senderIdentityVerified: Boolean,
+        liveAuthCheck: suspend () -> EffectiveAuthorization?
+    ): ReplyDispatchResult {
+        if (!senderIdentityVerified) {
+            return ReplyDispatchResult.Withheld("Carrier SMS requires verified sender identity.")
+        }
+        val raw = phoneNumber.orEmpty()
+        if (raw.contains("@")) {
+            return ReplyDispatchResult.Withheld("Email target cannot receive carrier SMS fallback.")
+        }
+        val digitsOnly = raw.filter { it.isDigit() || it == '+' }
+        if (digitsOnly.length < 7) {
+            return ReplyDispatchResult.Withheld("No valid phone number available for SMS.")
+        }
+        val liveAuth = liveAuthCheck()
+        if (liveAuth == null || !liveAuth.automatedReplyAuthorized) {
+            return ReplyDispatchResult.Withheld("Authorization revoked before SMS dispatch.")
+        }
+        return if (smsDispatcher(digitsOnly, messageText)) {
+            ReplyDispatchResult.SentCarrierSms
+        } else {
+            ReplyDispatchResult.SendFailed("SMS dispatch failed.")
+        }
+    }
+
+    /**
+     * Explicit owner-initiated diagnostic SMS sender (Shield tab confirmation dialog).
+     */
+    fun sendDiagnosticSms(phoneNumber: String?, messageText: String): Boolean {
+        val raw = phoneNumber.orEmpty()
+        if (raw.contains("@")) return false
+        val digitsOnly = raw.filter { it.isDigit() || it == '+' }
+        if (digitsOnly.length < 7) return false
+        return smsDispatcher(digitsOnly, messageText)
+    }
+
+    companion object {
+        private fun defaultSendRemoteInput(context: Context, action: Notification.Action, messageText: String): Boolean =
+            runCatching {
+                val remoteInput = action.remoteInputs?.firstOrNull() ?: return false
+                val pending = action.actionIntent ?: return false
+                val intent = Intent()
+                val bundle = android.os.Bundle().apply {
+                    putCharSequence(remoteInput.resultKey, messageText)
+                }
+                android.app.RemoteInput.addResultsToIntent(
+                    action.remoteInputs,
+                    intent,
+                    bundle
+                )
+                pending.send(context, 0, intent)
+                true
+            }.getOrDefault(false)
+
+        private fun defaultSendSms(context: Context, digitsOnly: String, messageText: String): Boolean =
+            runCatching {
                 val smsManager = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
                     context.getSystemService(SmsManager::class.java)
                 } else {
@@ -343,8 +719,6 @@ class DeterministicResponder(private val context: Context) {
                 smsManager.sendMultipartTextMessage(digitsOnly, null, parts, null, null)
                 true
             }.getOrDefault(false)
-        }
-        return false
     }
 }
 
@@ -353,7 +727,10 @@ class DeterministicResponder(private val context: Context) {
  * Sleeps at near-zero battery; Android wakes it only when a notification arrives.
  * Watches SMS, chat apps, Gmail/Email apps, and any user-relevant notification.
  */
-class AegiraNotificationListenerService : NotificationListenerService() {
+open class AegiraNotificationListenerService : NotificationListenerService() {
+
+    protected open fun resolveDefaultSmsPackage(): String? =
+        runCatching { Telephony.Sms.getDefaultSmsPackage(applicationContext) }.getOrNull()
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val posted = sbn ?: return
@@ -368,6 +745,8 @@ class AegiraNotificationListenerService : NotificationListenerService() {
             .replace(Regex("\\s*\\(\\d+\\s+(?:new\\s+)?messages?\\)\\s*$", RegexOption.IGNORE_CASE), "")
             .trim()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()
+        val extraIsGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
+        val conversationTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
 
         // Prefer the LATEST message inside MessagingStyle (WhatsApp, WhatsApp Business, Google Messages)
         // so bundled notifications ("2 new messages") still reveal the real command!
@@ -422,9 +801,34 @@ class AegiraNotificationListenerService : NotificationListenerService() {
         // Skip Android 15/16 masked sensitive content notifications immediately
         if (text.contains("Sensitive notification content hidden", ignoreCase = true)) return
 
-        val sourceType = classifyPackage(pkg)
-        val replyAction = posted.notification.actions?.firstOrNull { action ->
-            !action.remoteInputs.isNullOrEmpty()
+        val distinctBundleSenders = messagesArr?.mapNotNull { b ->
+            val pName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                val person = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    b.getParcelable("sender_person", android.app.Person::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    b.getParcelable<android.app.Person>("sender_person")
+                }
+                person?.name?.toString()?.trim()
+            } else null
+            (pName ?: b.getCharSequence("sender")?.toString()?.trim()).takeIf { !it.isNullOrBlank() }
+        }?.toSet().orEmpty()
+
+        val isGroupChat = extraIsGroup ||
+            (conversationTitle.isNotEmpty() && latestSender.isNotEmpty() && !conversationTitle.equals(latestSender, ignoreCase = true)) ||
+            distinctBundleSenders.size > 1
+
+        val sourceType = classifyNotificationSource(
+            pkg = pkg,
+            defaultSmsPackage = resolveDefaultSmsPackage(),
+            notificationCategory = posted.notification.category
+        )
+        val replyAction = if (isGroupChat) {
+            null
+        } else {
+            posted.notification.actions?.firstOrNull { action ->
+                !action.remoteInputs.isNullOrEmpty()
+            }
         }
         val replyTokenId = if (replyAction != null) UUID.randomUUID().toString() else null
 
@@ -436,21 +840,44 @@ class AegiraNotificationListenerService : NotificationListenerService() {
             senderAddress = latestSenderAddress?.let { InputSanitizer.sanitize(it) },
             messageText = text,
             receivedAtMs = System.currentTimeMillis(),
-            replyTokenId = replyTokenId
+            replyTokenId = replyTokenId,
+            isGroupConversation = isGroupChat
         )
         TriggerEventBus.emit(event, replyAction)
     }
 
-    private fun classifyPackage(pkg: String): TriggerSourceType {
-        val lower = pkg.lowercase()
-        return when {
-            lower.contains("messaging") || lower.contains("mms") || lower.contains("sms") ->
-                TriggerSourceType.NOTIFICATION_SMS
-            lower.contains("whatsapp") || lower.contains("telegram") || lower.contains("signal") ->
-                TriggerSourceType.NOTIFICATION_CHAT
-            lower.contains("gm") || lower.contains("mail") || lower.contains("outlook") ->
-                TriggerSourceType.NOTIFICATION_EMAIL
-            else -> TriggerSourceType.NOTIFICATION_OTHER
+    companion object {
+        /**
+         * Classifies notification source conservatively:
+         * - Only exact match with Android's authoritative default SMS handler produces [TriggerSourceType.NOTIFICATION_SMS].
+         * - Never infers carrier SMS from package-name substrings ("sms", "mms", "messaging").
+         */
+        fun classifyNotificationSource(
+            pkg: String,
+            defaultSmsPackage: String?,
+            notificationCategory: String? = null
+        ): TriggerSourceType {
+            val authoritativeSmsPkg = defaultSmsPackage?.trim()?.takeIf { it.isNotEmpty() }
+            if (authoritativeSmsPkg != null && pkg == authoritativeSmsPkg) {
+                return TriggerSourceType.NOTIFICATION_SMS
+            }
+            if (notificationCategory == Notification.CATEGORY_EMAIL) {
+                return TriggerSourceType.NOTIFICATION_EMAIL
+            }
+            if (pkg == "com.google.android.gm" || pkg == "com.microsoft.office.outlook") {
+                return TriggerSourceType.NOTIFICATION_EMAIL
+            }
+            if (notificationCategory == Notification.CATEGORY_MESSAGE) {
+                return TriggerSourceType.NOTIFICATION_CHAT
+            }
+            if (pkg == "org.thoughtcrime.securesms" ||
+                pkg == "com.whatsapp" ||
+                pkg == "com.whatsapp.w4b" ||
+                pkg == "org.telegram.messenger"
+            ) {
+                return TriggerSourceType.NOTIFICATION_CHAT
+            }
+            return TriggerSourceType.NOTIFICATION_OTHER
         }
     }
 }

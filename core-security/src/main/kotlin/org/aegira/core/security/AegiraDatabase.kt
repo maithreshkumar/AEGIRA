@@ -1,6 +1,7 @@
 package org.aegira.core.security
 
 import android.content.Context
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -11,17 +12,30 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
+import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import org.aegira.core.model.ActionType
 import org.aegira.core.model.ActivityEntry
 import org.aegira.core.model.ActivityOutcome
 import org.aegira.core.model.AegiraError
 import org.aegira.core.model.AnchorRole
+import org.aegira.core.model.ContactCapability
+import org.aegira.core.model.EffectiveAuthorization
 import org.aegira.core.model.IconAnchor
+import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.SkillConfig
 import org.aegira.core.model.TriggerSourceType
 import org.aegira.core.model.TrustedContact
@@ -29,14 +43,15 @@ import org.aegira.core.model.TrustedContact
 @Entity(tableName = "trusted_contacts")
 data class TrustedContactEntity(
     @PrimaryKey val id: String,
-    val contactLookupKey: String = "",
+    @ColumnInfo(defaultValue = "''") val contactLookupKey: String = "",
     val displayNameEnc: String,
     val phoneOrEmailEnc: String,
     val codeWordHash: String?,
-    val permissionNoteEnc: String = "",
-    val allowedActionsJson: String,
-    val canRequestEmergencyUnlock: Boolean,
-    val enabled: Boolean
+    @ColumnInfo(defaultValue = "''") val permissionNoteEnc: String = "",
+    @ColumnInfo(defaultValue = "'[]'") val capabilitiesJson: String = "[]",
+    @ColumnInfo(defaultValue = "0") val allowSmsFallback: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val needsPermissionReview: Boolean = false,
+    @ColumnInfo(defaultValue = "1") val enabled: Boolean = true
 )
 
 /**
@@ -84,6 +99,9 @@ interface TrustedContactDao {
 
     @Query("SELECT * FROM trusted_contacts WHERE enabled = 1")
     suspend fun getAllEnabled(): List<TrustedContactEntity>
+
+    @Query("SELECT * FROM trusted_contacts WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): TrustedContactEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: TrustedContactEntity)
@@ -138,9 +156,18 @@ interface SkillConfigDao {
         ActivityLogEntity::class,
         SkillConfigEntity::class
     ],
-    version = 3,
-    exportSchema = false
+    version = 5,
+    exportSchema = true
 )
+/**
+ * Local encrypted-contact and skill policy Room database.
+ * Schema history note:
+ * - Schemas 1.json, 2.json, and 3.json are manually reconstructed fixtures derived from
+ *   HEAD (v3, baseline commit c5336c7 with exportSchema=false) and historical migration SQL,
+ *   not authentic exports from historical pre-v3 releases.
+ * - Schemas 4.json and 5.json are exported directly by Room KSP.
+ * - trusted_contacts has only PRIMARY KEY(id) and zero secondary indexes.
+ */
 abstract class AegiraDatabase : RoomDatabase() {
     abstract fun trustedContacts(): TrustedContactDao
     abstract fun iconAnchors(): IconAnchorDao
@@ -151,19 +178,95 @@ abstract class AegiraDatabase : RoomDatabase() {
         @Volatile
         private var instance: AegiraDatabase? = null
 
-        private val MIGRATION_1_2 = object : Migration(1, 2) {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE trusted_contacts ADD COLUMN permissionNoteEnc TEXT NOT NULL DEFAULT ''")
             }
         }
 
-        private val MIGRATION_2_3 = object : Migration(2, 3) {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE trusted_contacts ADD COLUMN contactLookupKey TEXT NOT NULL DEFAULT ''")
                 // Remove legacy manual/unlinked test contacts so all Trusted People come strictly from Contacts.
                 db.execSQL("DELETE FROM trusted_contacts WHERE contactLookupKey = ''")
             }
         }
+
+        /**
+         * Conservative v3 -> v4 migration:
+         * - Rebuilds trusted_contacts to remove legacy allowedActionsJson and canRequestEmergencyUnlock.
+         * - Uses PRIMARY KEY(id) only (no secondary indexes).
+         * - Migrates all existing contacts with an empty capability set ('[]') and needsPermissionReview = 1.
+         * - Preserves encrypted displayNameEnc, phoneOrEmailEnc, permissionNoteEnc, and codeWordHash verbatim.
+         */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `trusted_contacts_new` (
+                        `id` TEXT NOT NULL,
+                        `contactLookupKey` TEXT NOT NULL DEFAULT '',
+                        `displayNameEnc` TEXT NOT NULL,
+                        `phoneOrEmailEnc` TEXT NOT NULL,
+                        `codeWordHash` TEXT,
+                        `permissionNoteEnc` TEXT NOT NULL DEFAULT '',
+                        `capabilitiesJson` TEXT NOT NULL DEFAULT '[]',
+                        `needsPermissionReview` INTEGER NOT NULL DEFAULT 0,
+                        `enabled` INTEGER NOT NULL DEFAULT 1,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `trusted_contacts_new` (
+                        `id`,
+                        `contactLookupKey`,
+                        `displayNameEnc`,
+                        `phoneOrEmailEnc`,
+                        `codeWordHash`,
+                        `permissionNoteEnc`,
+                        `capabilitiesJson`,
+                        `needsPermissionReview`,
+                        `enabled`
+                    )
+                    SELECT
+                        `id`,
+                        `contactLookupKey`,
+                        `displayNameEnc`,
+                        `phoneOrEmailEnc`,
+                        `codeWordHash`,
+                        `permissionNoteEnc`,
+                        '[]',
+                        1,
+                        `enabled`
+                    FROM `trusted_contacts`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `trusted_contacts`")
+                db.execSQL("ALTER TABLE `trusted_contacts_new` RENAME TO `trusted_contacts`")
+            }
+        }
+
+        /**
+         * Conservative v4 -> v5 migration:
+         * - Adds explicit per-contact allowSmsFallback defaulting to 0 (false = denied).
+         * - Preserves all existing encrypted contact fields, codeWordHash, capabilitiesJson, and review flags.
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE trusted_contacts ADD COLUMN allowSmsFallback INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5
+        )
 
         fun getInstance(context: Context): AegiraDatabase =
             instance ?: synchronized(this) {
@@ -172,19 +275,74 @@ abstract class AegiraDatabase : RoomDatabase() {
                     AegiraDatabase::class.java,
                     "aegira_offline_vault.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(*ALL_MIGRATIONS)
                     .build()
                     .also { instance = it }
             }
     }
 }
 
+sealed class PermissionChangeEvent {
+    data class ContactUpdated(val contactId: String) : PermissionChangeEvent()
+    data class ContactRemoved(val contactId: String) : PermissionChangeEvent()
+    data object GlobalConfigUpdated : PermissionChangeEvent()
+}
+
+data class LiveContactAuthorization(
+    val contact: TrustedContact,
+    val config: SkillConfig,
+    val authorization: EffectiveAuthorization,
+    val policyRevision: Long
+)
+
+data class GateVaultSnapshot(
+    val config: SkillConfig,
+    val enabledContactsWithHashes: List<Pair<TrustedContact, String?>>,
+    val anchorRoles: Set<AnchorRole>,
+    val policyRevision: Long
+)
+
 class AegiraVaultRepository(
     private val db: AegiraDatabase,
     private val cipher: KeystoreCipher = KeystoreCipher()
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val configMutex = Mutex()
+    private val contactMutex = Mutex()
+    private val _policyRevision = MutableStateFlow(0L)
+    val policyRevision: StateFlow<Long> = _policyRevision.asStateFlow()
+
+    private val _lastPolicyChangeSeq = MutableStateFlow(0L)
+    val lastPolicyChangeSeq: StateFlow<Long> = _lastPolicyChangeSeq.asStateFlow()
+
+    private val _cipherIntegrityWarning = MutableStateFlow<String?>(null)
+    val cipherIntegrityWarning: StateFlow<String?> = _cipherIntegrityWarning.asStateFlow()
+
+    private val _permissionChanges = MutableSharedFlow<PermissionChangeEvent>(
+        replay = 0,
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.SUSPEND
+    )
+    val permissionChanges: SharedFlow<PermissionChangeEvent> = _permissionChanges.asSharedFlow()
+
+    /**
+     * Reads configuration, trusted contacts, anchor roles, and the current policy revision
+     * inside a single Room transaction so Layer 1 never observes a torn snapshot.
+     */
+    suspend fun loadGateSnapshot(): GateVaultSnapshot = db.withTransaction {
+        val revision = _policyRevision.value
+        val config = getSkillConfig()
+        val contacts = getEnabledContactsWithHashes()
+        val anchorRoles = db.iconAnchors().getAll().mapNotNull {
+            runCatching { AnchorRole.valueOf(it.role) }.getOrNull()
+        }.toSet()
+        GateVaultSnapshot(
+            config = config,
+            enabledContactsWithHashes = contacts,
+            anchorRoles = anchorRoles,
+            policyRevision = revision
+        )
+    }
 
     fun observeContacts(): Flow<List<TrustedContact>> =
         db.trustedContacts().observeAll().map { list -> list.map(::toDomain) }
@@ -192,37 +350,90 @@ class AegiraVaultRepository(
     suspend fun getEnabledContactsWithHashes(): List<Pair<TrustedContact, String?>> =
         db.trustedContacts().getAllEnabled().map { entity -> toDomain(entity) to entity.codeWordHash }
 
+    suspend fun getContactByIdWithHash(id: String): Pair<TrustedContact, String?>? =
+        db.trustedContacts().getById(id)?.let { entity -> toDomain(entity) to entity.codeWordHash }
+
+    /**
+     * Authoritative live authorization lookup against persisted Room state.
+     * - Returns null if contact was deleted, disabled, failed decryption, or policyRevision changed.
+     * - Rejects any codeword transition including null -> non-null when [enforceCodeWordSnapshot] is true.
+     */
+    suspend fun resolveLiveAuthorization(
+        contactId: String,
+        isDeviceLocked: Boolean,
+        emergencyCodeWordVerified: Boolean = false,
+        expectedCodeWordHash: String? = null,
+        enforceCodeWordSnapshot: Boolean = true,
+        expectedPolicyRevision: Long? = null
+    ): LiveContactAuthorization? {
+        val currentRevision = _policyRevision.value
+        if (expectedPolicyRevision != null && currentRevision != expectedPolicyRevision) {
+            return null
+        }
+        val entity = db.trustedContacts().getById(contactId) ?: return null
+        if (!entity.enabled) return null
+        if (enforceCodeWordSnapshot && entity.codeWordHash != expectedCodeWordHash) {
+            return null
+        }
+        val contact = toDomain(entity)
+        if (!contact.enabled) return null
+        val config = getSkillConfig()
+        val auth = PermissionPolicy.authorize(
+            contactCapabilities = contact.capabilities,
+            globalCapabilities = config.enabledCapabilities(),
+            isDeviceLocked = isDeviceLocked,
+            contactEnabled = contact.enabled,
+            emergencyCodeWordVerified = emergencyCodeWordVerified,
+            contactAllowSmsFallback = contact.allowSmsFallback
+        )
+        return LiveContactAuthorization(
+            contact = contact,
+            config = config,
+            authorization = auth,
+            policyRevision = currentRevision
+        )
+    }
+
     suspend fun saveContact(
         contact: TrustedContact,
         plainCodeWord: String?,
         keepExistingCodeWordIfBlank: Boolean = false
     ) {
-        val trimmedCode = plainCodeWord?.trim().orEmpty()
-        val codeHash = when {
-            trimmedCode.isNotEmpty() -> Sha256Verifier.hashString(trimmedCode.lowercase())
-            keepExistingCodeWordIfBlank -> {
-                db.trustedContacts().getAllEnabled().firstOrNull { it.id == contact.id }?.codeWordHash
-                    ?: runCatching {
-                        getEnabledContactsWithHashes().firstOrNull { it.first.id == contact.id }?.second
-                    }.getOrNull()
+        contactMutex.withLock {
+            val trimmedCode = plainCodeWord?.trim().orEmpty()
+            val existingEntity = db.trustedContacts().getById(contact.id)
+            val codeHash = when {
+                trimmedCode.isNotEmpty() -> Sha256Verifier.hashString(trimmedCode.lowercase())
+                keepExistingCodeWordIfBlank -> existingEntity?.codeWordHash
+                else -> null
             }
-            else -> null
+            val entity = TrustedContactEntity(
+                id = contact.id,
+                contactLookupKey = contact.contactLookupKey,
+                displayNameEnc = cipher.encrypt(contact.displayName),
+                phoneOrEmailEnc = cipher.encrypt(contact.phoneOrEmail),
+                codeWordHash = codeHash,
+                permissionNoteEnc = cipher.encrypt(contact.permissionNote.trim()),
+                capabilitiesJson = json.encodeToString(contact.capabilities.toList()),
+                allowSmsFallback = contact.allowSmsFallback,
+                needsPermissionReview = contact.needsPermissionReview,
+                enabled = contact.enabled
+            )
+            db.trustedContacts().upsert(entity)
+            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+            _policyRevision.update { it + 1L }
         }
-        val entity = TrustedContactEntity(
-            id = contact.id,
-            contactLookupKey = contact.contactLookupKey,
-            displayNameEnc = cipher.encrypt(contact.displayName),
-            phoneOrEmailEnc = cipher.encrypt(contact.phoneOrEmail),
-            codeWordHash = codeHash,
-            permissionNoteEnc = cipher.encrypt(contact.permissionNote.trim()),
-            allowedActionsJson = json.encodeToString(contact.allowedActions.toList()),
-            canRequestEmergencyUnlock = contact.canRequestEmergencyUnlock,
-            enabled = contact.enabled
-        )
-        db.trustedContacts().upsert(entity)
+        _permissionChanges.emit(PermissionChangeEvent.ContactUpdated(contact.id))
     }
 
-    suspend fun deleteContact(id: String) = db.trustedContacts().deleteById(id)
+    suspend fun deleteContact(id: String) {
+        contactMutex.withLock {
+            db.trustedContacts().deleteById(id)
+            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+            _policyRevision.update { it + 1L }
+        }
+        _permissionChanges.emit(PermissionChangeEvent.ContactRemoved(id))
+    }
 
     fun observeAnchors(): Flow<List<IconAnchor>> =
         db.iconAnchors().observeAll().map { list ->
@@ -311,25 +522,92 @@ class AegiraVaultRepository(
 
     fun observeSkillConfig(): Flow<SkillConfig> =
         db.skillConfig().observe().map { entity ->
-            entity?.let { json.decodeFromString<SkillConfig>(it.configJson) } ?: SkillConfig()
+            decodeSkillConfigFailClosed(entity)
         }
 
     suspend fun getSkillConfig(): SkillConfig =
-        db.skillConfig().get()?.let { json.decodeFromString<SkillConfig>(it.configJson) } ?: SkillConfig()
+        decodeSkillConfigFailClosed(db.skillConfig().get())
 
     suspend fun saveSkillConfig(config: SkillConfig) {
-        db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = json.encodeToString(config)))
+        configMutex.withLock {
+            db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = json.encodeToString(config)))
+            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+            _policyRevision.update { it + 1L }
+        }
+        _permissionChanges.emit(PermissionChangeEvent.GlobalConfigUpdated)
+    }
+
+    /**
+     * Atomic read-modify-write update under [configMutex] to prevent stale UI snapshot overwrites.
+     */
+    suspend fun updateSkillConfig(transform: (SkillConfig) -> SkillConfig): SkillConfig {
+        val updated = configMutex.withLock {
+            val current = getSkillConfig()
+            val next = transform(current)
+            db.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = json.encodeToString(next)))
+            _lastPolicyChangeSeq.value = MonotonicSequenceClock.next()
+            _policyRevision.update { it + 1L }
+            next
+        }
+        _permissionChanges.emit(PermissionChangeEvent.GlobalConfigUpdated)
+        return updated
+    }
+
+    private fun decodeSkillConfigFailClosed(entity: SkillConfigEntity?): SkillConfig {
+        entity ?: return SkillConfig()
+        return runCatching {
+            json.decodeFromString<SkillConfig>(entity.configJson)
+        }.getOrElse {
+            SkillConfig(
+                flashlightEnabled = false,
+                mobileDataEnabled = false,
+                statusAndLocationEnabled = false,
+                callingAndNavigationEnabled = false,
+                messagingEnabled = false,
+                emergencyAccessEnabled = false
+            )
+        }
     }
 
     private fun toDomain(entity: TrustedContactEntity): TrustedContact {
-        val actions = runCatching {
-            json.decodeFromString<List<ActionType>>(entity.allowedActionsJson).toSet()
-        }.getOrDefault(emptySet())
-        val name = runCatching { cipher.decrypt(entity.displayNameEnc) }.getOrDefault("Contact")
-        val addr = runCatching { cipher.decrypt(entity.phoneOrEmailEnc) }.getOrDefault("")
+        var integrityError = false
+        var keyInvalidated = false
+        var badTag = false
+        val capabilities = runCatching {
+            json.decodeFromString<List<ContactCapability>>(entity.capabilitiesJson).toSet()
+        }.getOrElse {
+            integrityError = true
+            emptySet()
+        }
+        val name = runCatching { cipher.decrypt(entity.displayNameEnc) }.getOrElse { err ->
+            integrityError = true
+            if (err is android.security.keystore.KeyPermanentlyInvalidatedException) keyInvalidated = true
+            if (err is javax.crypto.AEADBadTagException) badTag = true
+            "Contact"
+        }
+        val addr = runCatching { cipher.decrypt(entity.phoneOrEmailEnc) }.getOrElse { err ->
+            integrityError = true
+            if (err is android.security.keystore.KeyPermanentlyInvalidatedException) keyInvalidated = true
+            if (err is javax.crypto.AEADBadTagException) badTag = true
+            ""
+        }
         val note = if (entity.permissionNoteEnc.isNotEmpty()) {
-            runCatching { cipher.decrypt(entity.permissionNoteEnc) }.getOrDefault("")
+            runCatching { cipher.decrypt(entity.permissionNoteEnc) }.getOrElse { err ->
+                integrityError = true
+                if (err is android.security.keystore.KeyPermanentlyInvalidatedException) keyInvalidated = true
+                if (err is javax.crypto.AEADBadTagException) badTag = true
+                ""
+            }
         } else ""
+        if (integrityError) {
+            val detail = when {
+                keyInvalidated -> "Keystore encryption key was permanently invalidated; affected contacts were disabled fail-closed."
+                badTag -> "Contact ciphertext failed AES-GCM authentication; affected contacts were disabled fail-closed."
+                else -> "Corrupt contact vault record detected; affected contacts were disabled fail-closed."
+            }
+            _cipherIntegrityWarning.value = detail
+            runCatching { android.util.Log.e("AEGIRA_VAULT", detail) }
+        }
         return TrustedContact(
             id = entity.id,
             contactLookupKey = entity.contactLookupKey,
@@ -337,9 +615,10 @@ class AegiraVaultRepository(
             phoneOrEmail = addr,
             hasCodeWord = !entity.codeWordHash.isNullOrEmpty(),
             permissionNote = note,
-            allowedActions = actions,
-            canRequestEmergencyUnlock = entity.canRequestEmergencyUnlock,
-            enabled = entity.enabled
+            capabilities = if (integrityError) emptySet() else capabilities,
+            allowSmsFallback = if (integrityError) false else entity.allowSmsFallback,
+            needsPermissionReview = entity.needsPermissionReview || integrityError,
+            enabled = entity.enabled && !integrityError
         )
     }
 }
