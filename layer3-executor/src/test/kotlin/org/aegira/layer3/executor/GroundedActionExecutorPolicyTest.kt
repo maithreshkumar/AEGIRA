@@ -675,4 +675,124 @@ class GroundedActionExecutorPolicyTest {
         assertEquals(AegiraErrorCode.USER_EMERGENCY_STOP, resEpochMismatch.error.code)
         assertTrue(torch.calls.isEmpty())
     }
+
+    @Test
+    fun sendMessageStepEnforcesLiveAuthSelfInvariantAndFailClosedDispatcher() = runBlocking {
+        val contact = TrustedContact(
+            id = "c-msg",
+            contactLookupKey = "k-msg",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = true,
+            capabilities = setOf(ContactCapability.SEND_MESSAGES, ContactCapability.EMERGENCY_ACCESS),
+            allowSmsFallback = true
+        )
+        vault.saveContact(contact, plainCodeWord = "lotus")
+        vault.saveSkillConfig(SkillConfig(messagingEnabled = true, emergencyAccessEnabled = true))
+        val snap = vault.loadGateSnapshot()
+        val auth = PermissionPolicy.authorize(
+            contactCapabilities = contact.capabilities,
+            globalCapabilities = snap.config.enabledCapabilities(),
+            isDeviceLocked = false,
+            emergencyCodeWordVerified = true,
+            contactAllowSmsFallback = contact.allowSmsFallback
+        )
+        val selfStep = ActionStep(
+            index = 0,
+            type = ActionType.SEND_MESSAGE,
+            label = "Message Mom",
+            targetQuery = "SELF",
+            recipientType = org.aegira.core.model.MessageRecipientType.SELF_REQUESTER,
+            messageBody = "hi"
+        )
+        val selfPlan = ActionPlan(
+            requestId = "r-msg-self",
+            summary = "Message Mom",
+            steps = listOf(selfStep),
+            plannedBy = PlannerSource.DETERMINISTIC_MOCK,
+            confidence = 0.99f
+        )
+
+        // 1. Fail closed if no outboundMessageSender callback is supplied
+        val missingDispatcherRes = executor.executePlan(
+            plan = selfPlan,
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            contactId = contact.id,
+            contactLabel = contact.displayName,
+            initialAllowedActions = auth.allowedActions,
+            expectedPolicyRevision = snap.policyRevision,
+            outboundMessageSender = null
+        )
+        assertTrue(missingDispatcherRes is ExecutionResult.Stopped)
+
+        // 2. Spoofed SELF_REQUESTER with targetQuery="Alice" fails before outboundMessageSender runs
+        var senderInvoked = 0
+        val spoofedPlan = selfPlan.copy(
+            steps = listOf(selfStep.copy(targetQuery = "Alice"))
+        )
+        val spoofedRes = executor.executePlan(
+            plan = spoofedPlan,
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            contactId = contact.id,
+            contactLabel = contact.displayName,
+            initialAllowedActions = auth.allowedActions,
+            expectedPolicyRevision = snap.policyRevision,
+            outboundMessageSender = {
+                senderInvoked++
+                null
+            }
+        )
+        assertTrue(spoofedRes is ExecutionResult.Stopped)
+        assertEquals(0, senderInvoked)
+
+        // 3. Valid SELF_REQUESTER executes once live auth succeeds (with expectedCodeWordHash)
+        val lotusHash = Sha256Verifier.hashString("lotus")
+        deviceLocked = true
+        val lockedRes = executor.executePlan(
+            plan = selfPlan,
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            contactId = contact.id,
+            contactLabel = contact.displayName,
+            initialAllowedActions = auth.allowedActions,
+            expectedPolicyRevision = snap.policyRevision,
+            liveAuthorizer = { locked ->
+                vault.resolveLiveAuthorization(
+                    contactId = contact.id,
+                    isDeviceLocked = locked,
+                    emergencyCodeWordVerified = true,
+                    expectedCodeWordHash = lotusHash
+                )?.authorization
+            },
+            outboundMessageSender = {
+                senderInvoked++
+                null
+            }
+        )
+        assertTrue(lockedRes is ExecutionResult.Success)
+        assertEquals(1, senderInvoked)
+
+        // 4. Locked without emergency codeword verification MUST fail closed
+        val lockedNoCodeRes = executor.executePlan(
+            plan = selfPlan,
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            contactId = contact.id,
+            contactLabel = contact.displayName,
+            initialAllowedActions = auth.allowedActions,
+            expectedPolicyRevision = snap.policyRevision,
+            liveAuthorizer = { locked ->
+                vault.resolveLiveAuthorization(
+                    contactId = contact.id,
+                    isDeviceLocked = locked,
+                    emergencyCodeWordVerified = false,
+                    expectedCodeWordHash = lotusHash
+                )?.authorization
+            },
+            outboundMessageSender = {
+                senderInvoked++
+                null
+            }
+        )
+        assertTrue(lockedNoCodeRes is ExecutionResult.Stopped)
+        assertEquals(1, senderInvoked)
+    }
 }

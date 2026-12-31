@@ -28,95 +28,60 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import org.aegira.core.model.EmergencyStopRegistry
 
-/**
- * Live bridge exposing AEGIRA's AccessibilityService instance safely in-process.
- * Monotonic stop/revocation epochs are guarded under [stateLock] so concurrent task startup
- * can never overwrite a newer emergency stop or revocation latch.
- */
 object AegiraAccessibilityBridge {
-    private val stateLock = Any()
-
     @Volatile
     var serviceInstance: AegiraAccessibilityService? = null
         internal set
 
+    init {
+        EmergencyStopRegistry.onOverlayHideRequested = {
+            serviceInstance?.overlayController?.hideAll()
+        }
+    }
+
     val isEnabled: Boolean
         get() = serviceInstance != null
 
-    val emergencyStopRequested = AtomicBoolean(false)
-    val revocationStopRequested = AtomicBoolean(false)
+    val emergencyStopRequested: AtomicBoolean
+        get() = EmergencyStopRegistry.emergencyStopRequested
 
-    private var stopEpoch: Long = 0L
-    private var revocationEpoch: Long = 0L
+    val revocationStopRequested: AtomicBoolean
+        get() = EmergencyStopRegistry.revocationStopRequested
 
-    /** Callback wired by AegiraRuntime to IMMEDIATELY cancel active coroutine Job + unload AI. */
-    @Volatile
-    var onEmergencyStopCallback: (() -> Unit)? = null
-
-    fun currentStopEpoch(): Long = synchronized(stateLock) { stopEpoch }
-
-    fun currentRevocationEpoch(): Long = synchronized(stateLock) { revocationEpoch }
-
-    fun isStopOrRevoked(): Boolean =
-        emergencyStopRequested.get() || revocationStopRequested.get()
-
-    /**
-     * Atomically marks emergency stop requested and advances [stopEpoch] BEFORE invoking callbacks.
-     * Repeated calls always advance [stopEpoch] and invoke [onEmergencyStopCallback] (when enabled).
-     */
-    fun requestEmergencyStop(invokeCallback: Boolean = true): Long {
-        val newEpoch = synchronized(stateLock) {
-            emergencyStopRequested.set(true)
-            stopEpoch += 1L
-            stopEpoch
+    var onEmergencyStopCallback: (() -> Unit)?
+        get() = EmergencyStopRegistry.onEmergencyStopCallback
+        set(value) {
+            EmergencyStopRegistry.onEmergencyStopCallback = value
         }
-        serviceInstance?.overlayController?.hideAll()
-        if (invokeCallback) {
-            onEmergencyStopCallback?.invoke()
-        }
-        return newEpoch
-    }
 
-    fun requestRevocationStop(): Long {
-        val newEpoch = synchronized(stateLock) {
-            revocationStopRequested.set(true)
-            revocationEpoch += 1L
-            revocationEpoch
-        }
-        serviceInstance?.overlayController?.hideAll()
-        return newEpoch
-    }
+    fun currentStopEpoch(): Long = EmergencyStopRegistry.currentStopEpoch()
 
-    /**
-     * Atomically clears prior stop/revocation latches ONLY when no newer emergency stop
-     * or revocation has occurred since [expectedStopEpoch] and [expectedRevocationEpoch]
-     * were captured.
-     */
+    fun currentRevocationEpoch(): Long = EmergencyStopRegistry.currentRevocationEpoch()
+
+    fun isStopOrRevoked(): Boolean = EmergencyStopRegistry.isStopOrRevoked()
+
+    fun requestEmergencyStop(invokeCallback: Boolean = true): Long =
+        EmergencyStopRegistry.requestEmergencyStop(invokeCallback = invokeCallback)
+
+    fun requestRevocationStop(): Long = EmergencyStopRegistry.requestRevocationStop()
+
     fun clearPriorStopIfEpochMatches(
         expectedStopEpoch: Long,
         expectedRevocationEpoch: Long? = null
-    ): Boolean =
-        synchronized(stateLock) {
-            if (stopEpoch != expectedStopEpoch) return@synchronized false
-            if (expectedRevocationEpoch != null && revocationEpoch != expectedRevocationEpoch) {
-                return@synchronized false
-            }
-            emergencyStopRequested.set(false)
-            revocationStopRequested.set(false)
-            true
-        }
+    ): Boolean = EmergencyStopRegistry.clearPriorRevocationIfEpochMatches(
+        expectedStopEpoch = expectedStopEpoch,
+        expectedRevocationEpoch = expectedRevocationEpoch
+    )
+
+    fun resumeAfterEmergencyStopByOwner() = EmergencyStopRegistry.resumeAfterEmergencyStopByOwner()
 
     /**
-     * Explicit test/harness reset only; production task execution must use
-     * [clearPriorStopIfEpochMatches] atomically at task registration instead of blind resets.
+     * Explicit test/harness reset only (delegates to [EmergencyStopRegistry.clearEmergencyStop]
+     * without decrementing monotonic `stopEpoch`).
      */
-    fun clearEmergencyStop() {
-        synchronized(stateLock) {
-            emergencyStopRequested.set(false)
-            revocationStopRequested.set(false)
-        }
-    }
+    fun clearEmergencyStop() = EmergencyStopRegistry.clearEmergencyStop()
 }
 
 /**

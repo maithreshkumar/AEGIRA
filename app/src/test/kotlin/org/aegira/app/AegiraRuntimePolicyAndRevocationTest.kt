@@ -988,4 +988,243 @@ class AegiraRuntimePolicyAndRevocationTest {
         // Final STOP was fired cleanly; ensure no stray reply was dispatched for final STOP burst
         assertTrue(AegiraAccessibilityBridge.emergencyStopRequested.get())
     }
+
+    @Test
+    fun queuedPreStopEventsInTriggerEventBusRemainBlockedAcrossEmergencyStopAndOwnerResume() = runBlocking {
+        val runtime = buildRuntime()
+        val mom = TrustedContact(
+            id = "mom-queue-h01",
+            contactLookupKey = "k-queue",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.SEND_MESSAGES)
+        )
+        runtime.vault.saveContact(mom, null)
+        runtime.vault.saveSkillConfig(SkillConfig(flashlightEnabled = true, messagingEnabled = true))
+
+        val collectorPaused = CompletableDeferred<Unit>()
+        val releaseCollector = CompletableDeferred<Unit>()
+        val collectorSubscribed = CompletableDeferred<Unit>()
+        val queuedEvents = mutableListOf<RawTriggerEvent>()
+
+        val queueDriverJob = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            collectorSubscribed.complete(Unit)
+            TriggerEventBus.incomingEvents().collect { evt ->
+                if (evt.eventId == "warm-blocker") {
+                    collectorPaused.complete(Unit)
+                    releaseCollector.await()
+                } else {
+                    queuedEvents += evt
+                }
+            }
+        }
+        collectorSubscribed.await()
+
+        // Pause collector on warm-blocker so subsequent pre-STOP events sit buffered in TriggerEventBus
+        val warmEvt = emitChat("warm-blocker", "Hey AEGIRA status")
+        kotlinx.coroutines.withTimeout(5_000L) { collectorPaused.await() }
+
+        val preStop1 = emitChat("pre-stop-q1", "Hey AEGIRA turn on flashlight")
+        val preStop2 = emitChat("pre-stop-q2", "Hey AEGIRA turn on flashlight")
+        assertTrue(TriggerEventBus.hasReplyHandle(preStop1.replyTokenId))
+        assertTrue(TriggerEventBus.hasReplyHandle(preStop2.replyTokenId))
+
+        // Activate Emergency STOP while preStop1 and preStop2 are sitting inside TriggerEventBus queue!
+        runtime.forceCancelActiveTask()
+        assertTrue(runtime.emergencyStopLatched.value)
+        assertTrue(AegiraAccessibilityBridge.emergencyStopRequested.get())
+        assertFalse(TriggerEventBus.hasReplyHandle(preStop1.replyTokenId))
+        assertFalse(TriggerEventBus.hasReplyHandle(preStop2.replyTokenId))
+
+        // Emit attempt stamped BEFORE stop vs AFTER stop while latched
+        val preEpochSnap = warmEvt.ingressStopEpoch
+        val forgedPreAfterStop = RawTriggerEvent(
+            eventId = "stale-after-stop",
+            packageName = "com.whatsapp",
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            senderDisplay = "Mom",
+            senderAddress = "+919876543210",
+            messageText = "Hey AEGIRA turn on flashlight",
+            receivedAtMs = System.currentTimeMillis(),
+            replyTokenId = "tok-forged",
+            ingressStopEpoch = preEpochSnap
+        )
+        assertFalse("TriggerEventBus.emit must reject stale-epoch event", TriggerEventBus.emit(forgedPreAfterStop, dummyAction()))
+        assertFalse(TriggerEventBus.hasReplyHandle("tok-forged"))
+
+        // Release collector & process queued events via initialStopEpoch = event.ingressStopEpoch
+        releaseCollector.complete(Unit)
+        delay(50L)
+        queueDriverJob.cancel()
+
+        assertEquals(listOf("pre-stop-q1", "pre-stop-q2"), queuedEvents.map { it.eventId })
+        torch.torchOn = false
+        for (ev in queuedEvents) {
+            runtime.launchTrackedEvent(ev, bypassIdleCheck = true, initialStopEpoch = ev.ingressStopEpoch).join()
+        }
+        assertFalse("Pre-STOP queued events must NEVER toggle flashlight after STOP", torch.torchOn)
+        assertTrue("Pre-STOP queued events must NOT clear STOP latch", runtime.emergencyStopLatched.value)
+        assertTrue(AegiraAccessibilityBridge.emergencyStopRequested.get())
+
+        // Ordinary incoming notification AFTER STOP cannot be queued into TriggerEventBus or auto-clear STOP latch!
+        val postStopUnresumed = emitChat("post-stop-blocked", "Hey AEGIRA turn on flashlight")
+        assertFalse("Events during active STOP must not keep ReplyHandle", TriggerEventBus.hasReplyHandle(postStopUnresumed.replyTokenId))
+        runtime.launchTrackedEvent(postStopUnresumed, bypassIdleCheck = true, initialStopEpoch = postStopUnresumed.ingressStopEpoch).join()
+        assertFalse("Ordinary incoming notification must NOT clear active Emergency STOP", torch.torchOn)
+        assertTrue(runtime.emergencyStopLatched.value)
+
+        // Owner clicks "Resume Protection" in UI -> clears latch AND advances monotonic epoch,
+        // so events captured BEFORE or DURING the STOP window BOTH stay permanently blocked!
+        runtime.resumeAfterEmergencyStop()
+        assertFalse(runtime.emergencyStopLatched.value)
+        runtime.launchTrackedEvent(preStop1, bypassIdleCheck = true, initialStopEpoch = preStop1.ingressStopEpoch).join()
+        assertFalse("Stale pre-STOP event MUST remain blocked even after owner resume", torch.torchOn)
+        runtime.launchTrackedEvent(postStopUnresumed, bypassIdleCheck = true, initialStopEpoch = postStopUnresumed.ingressStopEpoch).join()
+        assertFalse("Event captured during active STOP MUST remain blocked after owner resume", torch.torchOn)
+
+        val genuineNewEvt = emitChat("genuine-post-resume", "Hey AEGIRA turn on flashlight")
+        runtime.launchTrackedEvent(genuineNewEvt, bypassIdleCheck = true, initialStopEpoch = genuineNewEvt.ingressStopEpoch).join()
+        assertTrue("Genuinely new post-resume event executes normally", torch.torchOn)
+    }
+
+    @Test
+    fun triggerEventBusBufferOverflowDropsExcessAndCleansReplyHandles() = runBlocking {
+        val blockerEntered = CompletableDeferred<Unit>()
+        val releaseBlocker = CompletableDeferred<Unit>()
+        val subscribed = CompletableDeferred<Unit>()
+        val collectorJob = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            subscribed.complete(Unit)
+            TriggerEventBus.incomingEvents().collect { evt ->
+                if (evt.eventId == "overflow-gate") {
+                    blockerEntered.complete(Unit)
+                    releaseBlocker.await()
+                }
+            }
+        }
+        subscribed.await()
+
+        emitChat("overflow-gate", "Hey AEGIRA status")
+        kotlinx.coroutines.withTimeout(5_000L) { blockerEntered.await() }
+
+        val droppedTokens = mutableListOf<String>()
+        var accepted = 0
+        for (i in 1..45) {
+            val tok = "tok-ovf-$i"
+            val ev = RawTriggerEvent(
+                eventId = "ovf-$i",
+                packageName = "com.whatsapp",
+                sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+                senderDisplay = "Mom",
+                senderAddress = "+919876543210",
+                messageText = "Hey AEGIRA status",
+                receivedAtMs = System.currentTimeMillis(),
+                replyTokenId = tok
+            )
+            if (TriggerEventBus.emit(ev, dummyAction())) {
+                accepted++
+            } else {
+                droppedTokens += tok
+            }
+        }
+        assertEquals(32, accepted)
+        assertTrue(droppedTokens.isNotEmpty())
+        droppedTokens.forEach { tok ->
+            assertFalse("Dropped overflow event reply handle must be cleaned", TriggerEventBus.hasReplyHandle(tok))
+        }
+        releaseBlocker.complete(Unit)
+        collectorJob.cancel()
+    }
+
+    @Test
+    fun senderRelativeAndNamedMessagingEnforceIdentityTransportAndDuplicateFailClosed() = runBlocking {
+        val runtime = buildRuntime()
+        val mom = TrustedContact(
+            id = "mom-msg-id",
+            contactLookupKey = "k-mom",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.SEND_MESSAGES),
+            allowSmsFallback = false
+        )
+        val dad = TrustedContact(
+            id = "dad-msg-id",
+            contactLookupKey = "k-dad",
+            displayName = "Dad",
+            phoneOrEmail = "+919999900001",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT),
+            allowSmsFallback = false
+        )
+        val alice = TrustedContact(
+            id = "alice-mail",
+            contactLookupKey = "k-alice",
+            displayName = "Alice",
+            phoneOrEmail = "alice@example.com",
+            hasCodeWord = true,
+            capabilities = emptySet(),
+            allowSmsFallback = false
+        )
+        runtime.vault.saveContact(mom, null)
+        runtime.vault.saveContact(dad, null)
+        runtime.vault.saveContact(alice, "lotus")
+        runtime.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+
+        // 1. "Hey AEGIRA message me hi" -> replies directly to Mom via Mom's RemoteInput, zero SMS
+        runtime.processEvent(emitChat("msg-self-1", "Hey AEGIRA message me hi"), bypassIdleCheck = true)
+        assertEquals(listOf("hi"), sentRemote)
+        assertTrue(sentSms.isEmpty())
+
+        // 2. "Hey AEGIRA message myself reaching home" without RemoteInput & allowSmsFallback=false -> withheld
+        sentRemote.clear()
+        runtime.processEvent(
+            emitChat("msg-self-no-ri", "Hey AEGIRA message myself reaching home", token = null, withRemoteInput = false),
+            bypassIdleCheck = true
+        )
+        assertTrue(sentRemote.isEmpty())
+        assertTrue(sentSms.isEmpty())
+
+        // 3. Same with allowSmsFallback=true -> sends SMS strictly to Mom's verified number
+        runtime.vault.saveContact(mom.copy(allowSmsFallback = true), null)
+        runtime.processEvent(
+            emitChat("msg-self-sms", "Hey AEGIRA message myself reaching home", token = null, withRemoteInput = false),
+            bypassIdleCheck = true
+        )
+        assertTrue(sentRemote.isEmpty())
+        assertEquals(listOf("+919876543210" to "reaching home"), sentSms)
+
+        // 4. "Hey AEGIRA message Dad I am on my way" from Mom -> MUST NOT hijack Mom's RemoteInput!
+        //    Dispatches outbound SMS strictly to Dad's verified SMS number.
+        sentRemote.clear()
+        sentSms.clear()
+        runtime.processEvent(emitChat("msg-named-dad", "Hey AEGIRA message Dad I am on my way"), bypassIdleCheck = true)
+        assertTrue("Named outbound message must never hijack requester's RemoteInput thread", sentRemote.isEmpty())
+        assertEquals(listOf("+919999900001" to "I am on my way"), sentSms)
+
+        // 5. Email-only target "Alice" -> fails closed, zero SMS (fresh runtime avoids per-min rate limit from prior 4 msgs)
+        val runtime2 = buildRuntime()
+        sentSms.clear()
+        runtime2.processEvent(emitChat("msg-named-alice", "Hey AEGIRA message Alice hello"), bypassIdleCheck = true)
+        assertTrue(sentSms.isEmpty())
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, runtime2.lastError.value?.code)
+
+        // 6. Duplicate trusted contacts named "Dad" -> ambiguous target fails closed, zero SMS
+        runtime2.vault.saveContact(
+            dad.copy(id = "dad-dup-id", contactLookupKey = "k-dad-2", phoneOrEmail = "+919999900002"),
+            null
+        )
+        sentSms.clear()
+        runtime2.processEvent(emitChat("msg-named-dup-dad", "Hey AEGIRA message Dad hello"), bypassIdleCheck = true)
+        assertTrue("Ambiguous duplicate trusted contacts named Dad must fail closed", sentSms.isEmpty())
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, runtime2.lastError.value?.code)
+
+        // 7. Missing SEND_MESSAGES on requester -> denied for both "message me" and "message Dad"
+        runtime2.vault.saveContact(mom.copy(capabilities = emptySet(), allowSmsFallback = true), null)
+        sentRemote.clear()
+        sentSms.clear()
+        runtime2.processEvent(emitChat("msg-no-perm", "Hey AEGIRA message me hi"), bypassIdleCheck = true)
+        assertTrue(sentRemote.isEmpty())
+        assertTrue(sentSms.isEmpty())
+    }
 }

@@ -307,4 +307,73 @@ class PlanJsonParserTest {
             modelFile.delete()
         }
     }
+
+    @Test
+    fun senderRelativeMessagingPlannerAndValidatorEnforceSelfAndNamedRecipientInvariants() = kotlinx.coroutines.runBlocking {
+        val msgEnv = sampleEnvelope().copy(
+            allowedActions = setOf(
+                ActionType.SEND_MESSAGE,
+                ActionType.SEARCH_CONTACT,
+                ActionType.SHARE_LOCATION_TO_REQUESTER,
+                ActionType.GET_STATUS_SNAPSHOT,
+                ActionType.ABORT
+            ),
+            isPhoneCurrentlyLocked = true
+        )
+        val planner = DeterministicMockPlanner()
+
+        // 1. "message me hi" -> SEND_MESSAGE SELF_REQUESTER, zero SEARCH_CONTACT
+        val selfPlan = planner.plan(msgEnv.copy(sanitizedCommand = "message me hi")).getOrThrow()
+        assertEquals(1, selfPlan.steps.size)
+        val selfStep = selfPlan.steps.single()
+        assertEquals(ActionType.SEND_MESSAGE, selfStep.type)
+        assertEquals(org.aegira.core.model.MessageRecipientType.SELF_REQUESTER, selfStep.recipientType)
+        assertEquals("SELF", selfStep.targetQuery)
+        assertEquals("hi", selfStep.messageBody)
+
+        // 2. "message myself hello there" and "send this to me" -> SELF_REQUESTER
+        val myselfStep = planner.plan(msgEnv.copy(sanitizedCommand = "message myself hello there")).getOrThrow().steps.single()
+        assertEquals(org.aegira.core.model.MessageRecipientType.SELF_REQUESTER, myselfStep.recipientType)
+        assertEquals("SELF", myselfStep.targetQuery)
+        assertEquals("hello there", myselfStep.messageBody)
+
+        val toMeStep = planner.plan(msgEnv.copy(sanitizedCommand = "send this to me")).getOrThrow().steps.single()
+        assertEquals(org.aegira.core.model.MessageRecipientType.SELF_REQUESTER, toMeStep.recipientType)
+        assertEquals("SELF", toMeStep.targetQuery)
+        assertEquals("this", toMeStep.messageBody)
+
+        // 3. "send me your location", "sms me your location", "text me status", "message me battery" keep status/location semantics
+        val locPlan = planner.plan(msgEnv.copy(sanitizedCommand = "send me your location")).getOrThrow()
+        assertEquals(ActionType.SHARE_LOCATION_TO_REQUESTER, locPlan.steps.single().type)
+        assertEquals(ActionType.SHARE_LOCATION_TO_REQUESTER, planner.plan(msgEnv.copy(sanitizedCommand = "sms me your location")).getOrThrow().steps.single().type)
+        assertEquals(ActionType.GET_STATUS_SNAPSHOT, planner.plan(msgEnv.copy(sanitizedCommand = "text me status")).getOrThrow().steps.single().type)
+        assertEquals(ActionType.GET_STATUS_SNAPSHOT, planner.plan(msgEnv.copy(sanitizedCommand = "message me battery")).getOrThrow().steps.single().type)
+
+        // 4. "message Dad hi" & "message my mom I am safe" -> NAMED_CONTACT; [PIN_REDACTED] blocked
+        assertTrue(planner.plan(msgEnv.copy(sanitizedCommand = "message Dad [PIN_REDACTED]")).isFailure)
+        val dadStep = planner.plan(msgEnv.copy(sanitizedCommand = "message Dad hi")).getOrThrow().steps.single()
+        assertEquals(ActionType.SEND_MESSAGE, dadStep.type)
+        assertEquals(org.aegira.core.model.MessageRecipientType.NAMED_CONTACT, dadStep.recipientType)
+        assertEquals("Dad", dadStep.targetQuery)
+        assertEquals("hi", dadStep.messageBody)
+
+        val momStep = planner.plan(msgEnv.copy(sanitizedCommand = "message my mom I am safe")).getOrThrow().steps.single()
+        assertEquals(org.aegira.core.model.MessageRecipientType.NAMED_CONTACT, momStep.recipientType)
+        assertEquals("mom", momStep.targetQuery)
+        assertEquals("I am safe", momStep.messageBody)
+
+        // 5. Missing body or ambiguous pronoun/connector -> fail closed (PlanValidationException)
+        assertTrue(planner.plan(msgEnv.copy(sanitizedCommand = "message me")).isFailure)
+        assertTrue(planner.plan(msgEnv.copy(sanitizedCommand = "message Dad")).isFailure)
+        assertTrue(planner.plan(msgEnv.copy(sanitizedCommand = "message someone hi")).isFailure)
+        assertTrue(planner.plan(msgEnv.copy(sanitizedCommand = "message mom or dad hi")).isFailure)
+
+        // 6. Adversarial LLM outputs overriding "message me hi" to NAMED_CONTACT / "Alice" / SEARCH_CONTACT are REJECTED
+        val selfCmdEnv = msgEnv.copy(sanitizedCommand = "message me hi")
+        val spoofedNamedJson = """{"summary":"Msg Alice","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","label":"Msg","recipientType":"NAMED_CONTACT","targetQuery":"Alice","messageBody":"hi"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(spoofedNamedJson, selfCmdEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val spoofedSearchJson = """{"summary":"Search","confidence":0.95,"steps":[{"index":0,"type":"SEARCH_CONTACT","label":"Search","targetQuery":"Mom"},{"index":1,"type":"SEND_MESSAGE","label":"Msg","recipientType":"SELF_REQUESTER","targetQuery":"SELF","messageBody":"hi"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(spoofedSearchJson, selfCmdEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+    }
 }

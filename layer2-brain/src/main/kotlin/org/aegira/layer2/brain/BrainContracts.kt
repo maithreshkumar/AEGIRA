@@ -19,6 +19,7 @@ import org.aegira.core.model.AegiraErrors
 import org.aegira.core.model.AnchorRole
 import org.aegira.core.model.CommandEnvelope
 import org.aegira.core.model.DesiredToggleState
+import org.aegira.core.model.MessageRecipientType
 import org.aegira.core.model.NavOp
 import org.aegira.core.model.NavStepDecision
 import org.aegira.core.model.NormalizedBox
@@ -56,8 +57,8 @@ interface LocalPlannerEngine {
  */
 object AegiraSystemPrompt {
     const val PLANNER_PROMPT = """Offline phone planner. No memory. Return ONLY compact JSON:
-{"summary":"short","confidence":0.95,"steps":[{"index":0,"type":"ALLOWED_ACTION","label":"short","desiredState":"ON|OFF|TOGGLE|null","targetQuery":"contact or app name or null"}]}
-Rules: Understand broken English, shortcuts (pls,trn,flsh,lgt,mob,loc,whr,batt), typos, emojis. Use ONLY actions in allowed. IMPORTANT: If cmd says "call me", "call back", "ring me", or "call myself", targetQuery MUST be the value of "from" (the sender's own name, NEVER the literal word "me"). "send me your location" means the phone owner's real GPS location via SHARE_LOCATION_TO_REQUESTER. For calling/finding a person, use CALL_CONTACT or SEARCH_CONTACT with targetQuery. For opening an app, use OPEN_APP with targetQuery. If unsafe/disallowed/unclear, emit 1 step "ABORT". Max 8 steps."""
+{"summary":"short","confidence":0.95,"steps":[{"index":0,"type":"ALLOWED_ACTION","label":"short","desiredState":"ON|OFF|TOGGLE|null","targetQuery":"contact or app name or SELF or null","recipientType":"SELF_REQUESTER|NAMED_CONTACT|null","messageBody":"text or null"}]}
+Rules: Understand broken English, shortcuts (pls,trn,flsh,lgt,mob,loc,whr,batt), typos, emojis. Use ONLY actions in allowed. IMPORTANT: If cmd says "call me", "call back", "ring me", or "call myself", use CALL_CONTACT with targetQuery matching "from". If cmd says "message me X", "message myself X", "send X to me", use SEND_MESSAGE with recipientType="SELF_REQUESTER", targetQuery="SELF", messageBody="X" (NEVER use SEARCH_CONTACT for SELF). If cmd says "message <name> X", use SEND_MESSAGE with recipientType="NAMED_CONTACT", targetQuery="<name>", messageBody="X". "send me your location" means the phone owner's real GPS location via SHARE_LOCATION_TO_REQUESTER. If recipient/body missing or ambiguous or unsafe/disallowed, emit 1 step "ABORT". Max 8 steps."""
 
     const val NAV_STEP_PROMPT = """Offline phone navigator. Pick ONE next action for the goal from the numbered screen items.
 Return ONLY JSON: {"op":"TAP|TYPE|SCROLL_DOWN|SCROLL_UP|BACK|DONE|ABORT","id":2,"text":"only for TYPE","why":"short if ABORT"}
@@ -88,8 +89,159 @@ internal data class RawStepDto(
     val anchorRole: String? = null,
     val expectedPackage: String? = null,
     val targetQuery: String? = null,
-    val verificationHint: String? = null
+    val verificationHint: String? = null,
+    val recipientType: String? = null,
+    val messageBody: String? = null
 )
+
+internal data class ParsedMessageIntent(
+    val recipientType: MessageRecipientType,
+    val targetQuery: String,
+    val messageBody: String
+)
+
+internal object MessagingCommandParser {
+    private val selfMessagePrefixRegex = Regex(
+        "^(?:message|msg|text|sms|reply(?:\\s+to)?|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s+(?:me|myself)(?:\\s+(?:saying|that)\\s+|\\s*[:,-]\\s*|\\s+)?(.*)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val sendToMeRegex = Regex(
+        "^send\\s+(?:(?:the|a)\\s+message\\s+)?(.+?)\\s+to\\s+(?:me|myself)\\b\\s*$",
+        RegexOption.IGNORE_CASE
+    )
+    private val messageVerbPrefixRegex = Regex(
+        "^(?:message|msg|text|sms|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s*(.*)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val namedMessageTailRegex = Regex(
+        "^(?:my\\s+)?([a-z0-9][a-z0-9._'-]{0,29})(?:\\s+(?:(?:saying|that)\\s+|[:,-]\\s*)?(.*))?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val statusOrLocationWordRegex = Regex(
+        "^(?:your\\s+|live\\s+|current\\s+|phone\\s+|device\\s+)?(?:location|gps|status|battery(?:\\s+level)?|coordinates|where\\s+(?:are\\s+you|u\\s+at))$",
+        RegexOption.IGNORE_CASE
+    )
+    private val ambiguousPronounSet = setOf(
+        "someone", "anybody", "anyone", "everybody", "everyone", "them", "him", "her", "they",
+        "friend", "contact", "person", "people", "somebody", "requester", "self"
+    )
+    private val ambiguousConnectorPrefix = Regex("^(?:or|and)\\b", RegexOption.IGNORE_CASE)
+
+    fun isSelfRelativeMessageCommand(command: String): Boolean {
+        val trimmed = command.trim()
+        val selfMatch = selfMessagePrefixRegex.matchEntire(trimmed)
+        if (selfMatch != null) {
+            val rawBody = selfMatch.groupValues[1].trim().removePrefix(":").removePrefix("-").trim()
+            if (!statusOrLocationWordRegex.matches(rawBody)) return true
+        }
+        val toMeMatch = sendToMeRegex.matchEntire(trimmed)
+        if (toMeMatch != null && !statusOrLocationWordRegex.matches(toMeMatch.groupValues[1].trim())) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Parses explicit messaging intents (`message me hi`, `message myself hello`, `send this to me`,
+     * `message Dad hi`, `message my mom hi`) strictly, or returns a [PlanValidationException] when
+     * recipient or message body is missing or ambiguous.
+     * Returns null only when [sanitizedCommand] is not a messaging command.
+     */
+    fun parseOrAbort(sanitizedCommand: String): Result<ParsedMessageIntent?> {
+        val trimmed = sanitizedCommand.trim()
+        if (trimmed.isEmpty()) return Result.success(null)
+
+        val selfMatch = selfMessagePrefixRegex.matchEntire(trimmed)
+        if (selfMatch != null) {
+            val rawBody = selfMatch.groupValues[1].trim()
+                .removePrefix(":")
+                .removePrefix("-")
+                .trim()
+            if (statusOrLocationWordRegex.matches(rawBody)) {
+                return Result.success(null)
+            }
+            if (rawBody.isEmpty()) {
+                return Result.failure(
+                    PlanValidationException(
+                        AegiraErrors.hallucinationAbort("Message text was missing after recipient 'me'.")
+                    )
+                )
+            }
+            return Result.success(
+                ParsedMessageIntent(
+                    recipientType = MessageRecipientType.SELF_REQUESTER,
+                    targetQuery = "SELF",
+                    messageBody = rawBody
+                )
+            )
+        }
+
+        val toMeMatch = sendToMeRegex.matchEntire(trimmed)
+        if (toMeMatch != null) {
+            val rawBody = toMeMatch.groupValues[1].trim()
+            if (statusOrLocationWordRegex.matches(rawBody)) {
+                return Result.success(null)
+            }
+            if (rawBody.isEmpty()) {
+                return Result.failure(
+                    PlanValidationException(
+                        AegiraErrors.hallucinationAbort("Message text was missing.")
+                    )
+                )
+            }
+            return Result.success(
+                ParsedMessageIntent(
+                    recipientType = MessageRecipientType.SELF_REQUESTER,
+                    targetQuery = "SELF",
+                    messageBody = rawBody
+                )
+            )
+        }
+
+        val msgMatch = messageVerbPrefixRegex.matchEntire(trimmed) ?: return Result.success(null)
+        val afterVerb = msgMatch.groupValues[1].trim()
+        if (afterVerb.isEmpty()) {
+            return Result.failure(
+                PlanValidationException(
+                    AegiraErrors.hallucinationAbort("Message recipient and content were missing.")
+                )
+            )
+        }
+        val namedMatch = namedMessageTailRegex.matchEntire(afterVerb)
+            ?: return Result.failure(
+                PlanValidationException(
+                    AegiraErrors.hallucinationAbort("Message recipient was ambiguous or unsupported.")
+                )
+            )
+        val rawRecipient = namedMatch.groupValues[1].trim()
+        val rawBody = namedMatch.groupValues.getOrNull(2)?.trim().orEmpty()
+            .removePrefix(":")
+            .removePrefix("-")
+            .trim()
+        val lowerRecipient = rawRecipient.lowercase()
+        if (lowerRecipient in ambiguousPronounSet || ambiguousConnectorPrefix.containsMatchIn(rawBody)) {
+            return Result.failure(
+                PlanValidationException(
+                    AegiraErrors.hallucinationAbort("Recipient \"$rawRecipient\" is ambiguous; refusing to guess.")
+                )
+            )
+        }
+        if (rawBody.isEmpty()) {
+            return Result.failure(
+                PlanValidationException(
+                    AegiraErrors.hallucinationAbort("Message text was missing for \"$rawRecipient\".")
+                )
+            )
+        }
+        return Result.success(
+            ParsedMessageIntent(
+                recipientType = MessageRecipientType.NAMED_CONTACT,
+                targetQuery = rawRecipient,
+                messageBody = rawBody
+            )
+        )
+    }
+}
 
 /**
  * Strict closed-vocabulary JSON validator.
@@ -191,6 +343,65 @@ object PlanJsonParser {
                 )
             }
 
+            val parsedRecipientType: MessageRecipientType?
+            val cleanBody: String?
+            val normalizedTargetQuery: String?
+            if (actionType == ActionType.SEND_MESSAGE) {
+                val rawRec = s.recipientType?.trim()?.uppercase()
+                parsedRecipientType = when (rawRec) {
+                    null, "", "NULL" -> if (cleanQuery == null || cleanQuery.equals("SELF", true) || cleanQuery.equals("REQUESTER", true)) {
+                        MessageRecipientType.SELF_REQUESTER
+                    } else {
+                        MessageRecipientType.NAMED_CONTACT
+                    }
+                    "SELF_REQUESTER", "SELF", "REQUESTER" -> MessageRecipientType.SELF_REQUESTER
+                    "NAMED_CONTACT" -> MessageRecipientType.NAMED_CONTACT
+                    else -> return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+                }
+                cleanBody = s.messageBody?.trim()
+                    ?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                    ?.let { InputSanitizer.sanitize(it, maxLength = 240) }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+                if (RedLinePolicy.findBlockedPhraseInCommand(cleanBody) != null ||
+                    cleanBody.contains("[PIN_REDACTED]", ignoreCase = true)
+                ) {
+                    return Result.failure(
+                        PlanValidationException(AegiraErrors.safetyBlocked("AI proposed blocked message text."))
+                    )
+                }
+
+                val isCmdSelf = MessagingCommandParser.isSelfRelativeMessageCommand(envelope.sanitizedCommand)
+                if (parsedRecipientType == MessageRecipientType.SELF_REQUESTER) {
+                    if (cleanQuery != null &&
+                        !cleanQuery.equals("SELF", ignoreCase = true) &&
+                        !cleanQuery.equals("REQUESTER", ignoreCase = true)
+                    ) {
+                        return Result.failure(
+                            PlanValidationException(
+                                AegiraErrors.safetyBlocked("AI proposed a non-SELF target on SELF_REQUESTER message.")
+                            )
+                        )
+                    }
+                    normalizedTargetQuery = "SELF"
+                } else {
+                    if (isCmdSelf) {
+                        return Result.failure(
+                            PlanValidationException(
+                                AegiraErrors.safetyBlocked("Model output cannot override authenticated requester target SELF.")
+                            )
+                        )
+                    }
+                    normalizedTargetQuery = cleanQuery
+                        ?.takeIf { !it.equals("SELF", true) && !it.equals("REQUESTER", true) }
+                        ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
+                }
+            } else {
+                parsedRecipientType = null
+                cleanBody = null
+                normalizedTargetQuery = cleanQuery
+            }
+
             ActionStep(
                 index = idx,
                 type = actionType,
@@ -198,9 +409,21 @@ object PlanJsonParser {
                 desiredState = toggle,
                 anchorRole = role,
                 expectedPackage = cleanPkg,
-                targetQuery = cleanQuery,
+                targetQuery = normalizedTargetQuery,
                 verificationHint = s.verificationHint?.let { InputSanitizer.sanitize(it, maxLength = 80) }
-                    ?.takeIf { it.isNotEmpty() }
+                    ?.takeIf { it.isNotEmpty() },
+                recipientType = parsedRecipientType,
+                messageBody = cleanBody
+            )
+        }
+
+        if (MessagingCommandParser.isSelfRelativeMessageCommand(envelope.sanitizedCommand) &&
+            steps.any { it.type == ActionType.SEARCH_CONTACT }
+        ) {
+            return Result.failure(
+                PlanValidationException(
+                    AegiraErrors.safetyBlocked("Global contact search is prohibited for SELF messaging.")
+                )
             )
         }
 
@@ -366,7 +589,9 @@ class DeterministicMockPlanner : LocalPlannerEngine {
             desired: DesiredToggleState? = null,
             role: AnchorRole? = null,
             pkg: String? = null,
-            query: String? = null
+            query: String? = null,
+            recipientType: MessageRecipientType? = null,
+            messageBody: String? = null
         ) {
             if (type in envelope.allowedActions) {
                 steps += ActionStep(
@@ -376,9 +601,62 @@ class DeterministicMockPlanner : LocalPlannerEngine {
                     desiredState = desired,
                     anchorRole = role,
                     expectedPackage = pkg,
-                    targetQuery = query
+                    targetQuery = query,
+                    recipientType = recipientType,
+                    messageBody = messageBody
                 )
             }
+        }
+
+        // First check explicit sender-relative or named outbound messaging intent cleanly.
+        val msgIntent = MessagingCommandParser.parseOrAbort(envelope.sanitizedCommand).getOrElse {
+            return Result.failure(it)
+        }
+        if (msgIntent != null) {
+            if (ActionType.SEND_MESSAGE !in envelope.allowedActions) {
+                return Result.failure(
+                    PlanValidationException(
+                        AegiraErrors.safetyBlocked("Sending messages is not authorized for this contact.")
+                    )
+                )
+            }
+            val bodyBlocked = RedLinePolicy.findBlockedPhraseInCommand(msgIntent.messageBody)
+            if (bodyBlocked != null || msgIntent.messageBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+                return Result.failure(
+                    PlanValidationException(
+                        AegiraErrors.safetyBlocked("Message text requested blocked or redacted sensitive content.")
+                    )
+                )
+            }
+            val stepLabel = if (msgIntent.recipientType == MessageRecipientType.SELF_REQUESTER) {
+                "Send message to requester (SELF)"
+            } else {
+                "Send message to ${msgIntent.targetQuery}"
+            }
+            addStep(
+                type = ActionType.SEND_MESSAGE,
+                label = stepLabel,
+                query = msgIntent.targetQuery,
+                recipientType = msgIntent.recipientType,
+                messageBody = msgIntent.messageBody
+            )
+            val policyErr = PermissionPolicy.validatePlanSteps(
+                steps = steps,
+                allowedActions = envelope.allowedActions,
+                isDeviceLocked = envelope.isPhoneCurrentlyLocked
+            )
+            if (policyErr != null) {
+                return Result.failure(PlanValidationException(policyErr))
+            }
+            return Result.success(
+                ActionPlan(
+                    requestId = envelope.requestId,
+                    summary = stepLabel.take(80),
+                    steps = steps,
+                    plannedBy = source,
+                    confidence = 0.99f
+                )
+            )
         }
 
         // Intent normalization for broken English, shortcuts, typos, and emojis

@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import org.aegira.core.model.ActionPlan
+import org.aegira.core.model.ActionStep
 import org.aegira.core.model.ActionType
 import org.aegira.core.model.ActivityEntry
 import org.aegira.core.model.ActivityOutcome
@@ -31,6 +32,7 @@ import org.aegira.core.model.AegiraError
 import org.aegira.core.model.AegiraErrorCode
 import org.aegira.core.model.AegiraErrors
 import org.aegira.core.model.AnchorRole
+import org.aegira.core.model.MessageRecipientType
 import org.aegira.core.model.NormalizedBox
 import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.RawTriggerEvent
@@ -47,6 +49,7 @@ import org.aegira.layer1.gate.GateDecision
 import org.aegira.layer1.gate.Layer1GateProcessor
 import org.aegira.layer1.gate.PhoneContactsRepository
 import org.aegira.layer1.gate.PresenceMonitor
+import org.aegira.layer1.gate.ReplyDispatchResult
 import org.aegira.layer1.gate.StatusSnapshotCollector
 import org.aegira.layer1.gate.TriggerEventBus
 import org.aegira.layer2.brain.DeterministicMockPlanner
@@ -132,6 +135,9 @@ class AegiraRuntime(
     private val _keystoreStatus = MutableStateFlow(keystoreCipher.inspectKeySecurity())
     val keystoreStatus: StateFlow<KeystoreSecurityStatus> = _keystoreStatus.asStateFlow()
 
+    private val _emergencyStopLatched = MutableStateFlow(AegiraAccessibilityBridge.emergencyStopRequested.get())
+    val emergencyStopLatched: StateFlow<Boolean> = _emergencyStopLatched.asStateFlow()
+
     private val taskLock = Any()
     private val taskLifecycleMutex = Mutex()
 
@@ -185,6 +191,20 @@ class AegiraRuntime(
 
     fun refreshKeystoreStatus() {
         _keystoreStatus.value = keystoreCipher.inspectKeySecurity()
+        _emergencyStopLatched.value = AegiraAccessibilityBridge.emergencyStopRequested.get()
+    }
+
+    /**
+     * Explicit owner-initiated resume after an Emergency STOP in UI.
+     * Clears the active STOP latch while preserving monotonic `stopEpoch` so any pre-STOP
+     * queued events remain permanently blocked.
+     */
+    fun resumeAfterEmergencyStop() {
+        AegiraAccessibilityBridge.resumeAfterEmergencyStopByOwner()
+        _emergencyStopLatched.value = false
+        if (_lastError.value?.code == AegiraErrorCode.USER_EMERGENCY_STOP) {
+            _lastError.value = null
+        }
     }
 
     private suspend fun cancelTaskForRevocation(task: ActiveTaskState) {
@@ -226,6 +246,7 @@ class AegiraRuntime(
         // Atomically set stop flag & advance bridge stopEpoch BEFORE checking activeTask, preventing
         // any concurrent startup from clearing this stop request.
         AegiraAccessibilityBridge.requestEmergencyStop(invokeCallback = false)
+        _emergencyStopLatched.value = true
         val current: ActiveTaskState? = synchronized(taskLock) {
             val existing = activeTask
             if (existing != null) {
@@ -264,8 +285,9 @@ class AegiraRuntime(
         started = true
         listenerJob = appScope.launch {
             TriggerEventBus.incomingEvents().collect { event ->
-                val collectedEpoch = AegiraAccessibilityBridge.currentStopEpoch()
-                launchTrackedEvent(event, bypassIdleCheck = false, initialStopEpoch = collectedEpoch)
+                // Strictly bind to the event's ingress epoch captured at emission; NEVER re-sample
+                // currentStopEpoch() after collection.
+                launchTrackedEvent(event, bypassIdleCheck = false, initialStopEpoch = event.ingressStopEpoch)
             }
         }
     }
@@ -381,7 +403,7 @@ class AegiraRuntime(
     fun launchTrackedEvent(
         event: RawTriggerEvent,
         bypassIdleCheck: Boolean,
-        initialStopEpoch: Long = AegiraAccessibilityBridge.currentStopEpoch()
+        initialStopEpoch: Long = event.ingressStopEpoch
     ): Job =
         appScope.launch {
             processEvent(event, bypassIdleCheck = bypassIdleCheck, initialStopEpoch = initialStopEpoch)
@@ -390,9 +412,20 @@ class AegiraRuntime(
     internal suspend fun processEvent(
         event: RawTriggerEvent,
         bypassIdleCheck: Boolean,
-        initialStopEpoch: Long = AegiraAccessibilityBridge.currentStopEpoch()
+        initialStopEpoch: Long = event.ingressStopEpoch
     ) {
         android.util.Log.i("AEGIRA_TRACE", "processEvent source=${event.sourceType} bypassIdle=$bypassIdleCheck")
+        val stopLatched = AegiraAccessibilityBridge.emergencyStopRequested.get()
+        val epochMismatch = initialStopEpoch < 0L || initialStopEpoch != AegiraAccessibilityBridge.currentStopEpoch()
+        if (stopLatched || epochMismatch) {
+            TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
+            _activeBanner.value = null
+            _emergencyStopLatched.value = stopLatched
+            if (stopLatched) {
+                _lastError.value = AegiraErrors.userEmergencyStop()
+            }
+            return
+        }
         val lockedNow = isLockedProvider()
         when (val decision = gate.evaluate(event, bypassIdleCheck = bypassIdleCheck, isLockedOverride = lockedNow)) {
             is GateDecision.SilentDrop -> {
@@ -702,6 +735,7 @@ class AegiraRuntime(
         }
 
         // Resolve self-referential "me"/"myself"/"back" call targets to requester's verified displayName.
+        // SEND_MESSAGE SELF_REQUESTER targets intentionally keep canonical "SELF" and resolve by contactId.
         var redirectedSelfCall = false
         val resolvedSteps = plan.steps.map { step ->
             val q = step.targetQuery?.trim()?.lowercase().orEmpty()
@@ -788,7 +822,10 @@ class AegiraRuntime(
                 expectedStopEpoch = entryStopEpoch,
                 navStepDecider = if (needsWarmNav) {
                     { goal, pkg, screen, idx -> planner.decideNextNavStep(goal, pkg, screen, idx) }
-                } else null
+                } else null,
+                outboundMessageSender = { step ->
+                    dispatchOutboundMessage(event, decision, taskState, step, entryStopEpoch)
+                }
             )
         } finally {
             planner.wipeAndUnload()
@@ -862,6 +899,127 @@ class AegiraRuntime(
             is ExecutionResult.Stopped -> {
                 _lastError.value = result.error
                 dispatchFailureIfPermitted(event, decision, taskState, result.error)
+            }
+        }
+    }
+
+    private suspend fun dispatchOutboundMessage(
+        event: RawTriggerEvent,
+        decision: GateDecision.Passed,
+        taskState: ActiveTaskState,
+        step: ActionStep,
+        entryStopEpoch: Long
+    ): AegiraError? {
+        fun isAborted(): Boolean =
+            taskState.revokedByPolicy ||
+                taskState.emergencyStopped ||
+                taskState.superseded ||
+                AegiraAccessibilityBridge.isStopOrRevoked() ||
+                AegiraAccessibilityBridge.currentStopEpoch() != entryStopEpoch ||
+                vault.policyRevision.value != decision.policyRevision
+
+        if (isAborted()) {
+            return AegiraErrors.safetyBlocked("Authorization was revoked or task was stopped.")
+        }
+
+        val liveAuth = vault.resolveLiveAuthorization(
+            contactId = decision.contact.id,
+            isDeviceLocked = isLockedProvider(),
+            emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+            expectedCodeWordHash = decision.codeWordHashSnapshot,
+            enforceCodeWordSnapshot = true,
+            expectedPolicyRevision = decision.policyRevision
+        ) ?: return AegiraErrors.safetyBlocked("Authorization was revoked before sending message.")
+
+        if (ActionType.SEND_MESSAGE !in liveAuth.authorization.allowedActions ||
+            !liveAuth.authorization.automatedReplyAuthorized
+        ) {
+            return AegiraErrors.safetyBlocked("Messaging permission is disabled or unauthorized.")
+        }
+
+        val body = step.messageBody?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return AegiraErrors.hallucinationAbort("Message body was missing.")
+        val recipientType = step.recipientType
+            ?: return AegiraErrors.safetyBlocked("Recipient type was missing.")
+
+        return when (recipientType) {
+            MessageRecipientType.SELF_REQUESTER -> {
+                // Directly resolve ONLY the authenticated sender via decision.contact.id (zero global search!).
+                if (step.targetQuery != null && !step.targetQuery.equals("SELF", ignoreCase = true)) {
+                    return AegiraErrors.safetyBlocked("SELF_REQUESTER message target mismatch.")
+                }
+                if (event.sourceType == TriggerSourceType.DRY_RUN_TEST) {
+                    return null
+                }
+                val res = responder.sendAuthorizedReply(
+                    sourceType = event.sourceType,
+                    replyTokenId = decision.replyTokenId,
+                    fallbackPhoneNumber = liveAuth.contact.phoneOrEmail,
+                    messageText = body,
+                    isGroupConversation = event.isGroupConversation,
+                    senderIdentityVerified = decision.senderIdentityVerified,
+                    liveAuthCheck = {
+                        if (isAborted()) null else vault.resolveLiveAuthorization(
+                            contactId = decision.contact.id,
+                            isDeviceLocked = isLockedProvider(),
+                            emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+                            expectedCodeWordHash = decision.codeWordHashSnapshot,
+                            enforceCodeWordSnapshot = true,
+                            expectedPolicyRevision = decision.policyRevision
+                        )?.authorization
+                    },
+                    failureError = null
+                )
+                when (res) {
+                    ReplyDispatchResult.SentRemoteInput, ReplyDispatchResult.SentCarrierSms -> null
+                    is ReplyDispatchResult.Withheld -> AegiraErrors.safetyBlocked(res.reason)
+                    is ReplyDispatchResult.SendFailed -> AegiraErrors.postConditionFailed(res.reason)
+                }
+            }
+
+            MessageRecipientType.NAMED_CONTACT -> {
+                // Never hijack requester's RemoteInput thread to message a different person.
+                val rawQuery = step.targetQuery?.trim().orEmpty()
+                if (rawQuery.isEmpty() || rawQuery.equals("SELF", ignoreCase = true)) {
+                    return AegiraErrors.hallucinationAbort("Named recipient was missing.")
+                }
+                val enabledContacts = vault.getEnabledContactsWithHashes().map { it.first }
+                val matches = enabledContacts.filter { c ->
+                    c.displayName.trim().equals(rawQuery, ignoreCase = true)
+                }
+                if (matches.isEmpty()) {
+                    return AegiraErrors.contactNotFound(rawQuery)
+                }
+                if (matches.size > 1) {
+                    return AegiraErrors.safetyBlocked("Multiple trusted contacts named \"$rawQuery\"; refusing ambiguous recipient.")
+                }
+                val recipient = matches.single()
+                if (recipient.phoneOrEmail.contains('@') || recipient.phoneOrEmail.filter { it.isDigit() || it == '+' }.length < 7) {
+                    return AegiraErrors.safetyBlocked("Trusted contact \"${recipient.displayName}\" has no verified SMS phone number.")
+                }
+                if (event.sourceType == TriggerSourceType.DRY_RUN_TEST) {
+                    return null
+                }
+                val res = responder.sendAuthorizedOutboundSms(
+                    phoneNumber = recipient.phoneOrEmail,
+                    messageText = body,
+                    senderIdentityVerified = decision.senderIdentityVerified,
+                    liveAuthCheck = {
+                        if (isAborted()) null else vault.resolveLiveAuthorization(
+                            contactId = decision.contact.id,
+                            isDeviceLocked = isLockedProvider(),
+                            emergencyCodeWordVerified = decision.emergencyCodeWordVerified,
+                            expectedCodeWordHash = decision.codeWordHashSnapshot,
+                            enforceCodeWordSnapshot = true,
+                            expectedPolicyRevision = decision.policyRevision
+                        )?.authorization
+                    }
+                )
+                when (res) {
+                    ReplyDispatchResult.SentRemoteInput, ReplyDispatchResult.SentCarrierSms -> null
+                    is ReplyDispatchResult.Withheld -> AegiraErrors.safetyBlocked(res.reason)
+                    is ReplyDispatchResult.SendFailed -> AegiraErrors.postConditionFailed(res.reason)
+                }
             }
         }
     }

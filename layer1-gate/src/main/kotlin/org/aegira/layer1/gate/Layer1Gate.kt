@@ -22,6 +22,7 @@ import org.aegira.core.model.AegiraError
 import org.aegira.core.model.AegiraErrors
 import org.aegira.core.model.CommandInputSource
 import org.aegira.core.model.EffectiveAuthorization
+import org.aegira.core.model.EmergencyStopRegistry
 import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.PhoneStatusSnapshot
 import org.aegira.core.model.PresenceState
@@ -56,11 +57,26 @@ object TriggerEventBus : CommandInputSource {
         val senderDisplay: String = "",
         val sourceType: TriggerSourceType = TriggerSourceType.NOTIFICATION_OTHER,
         val isGroupConversation: Boolean = false,
-        val createdSeq: Long = MonotonicSequenceClock.next()
+        val createdSeq: Long = MonotonicSequenceClock.next(),
+        val createdStopEpoch: Long = 0L
     )
 
-    fun emit(event: RawTriggerEvent, replyAction: Notification.Action? = null) {
+    init {
+        EmergencyStopRegistry.onStopEpochAdvanced = { newEpoch ->
+            invalidateHandlesBeforeStopEpoch(newEpoch)
+        }
+    }
+
+    fun emit(event: RawTriggerEvent, replyAction: Notification.Action? = null): Boolean {
         val tokenId = event.replyTokenId
+        val epochAtEmit = EmergencyStopRegistry.currentStopEpoch()
+        if (EmergencyStopRegistry.emergencyStopRequested.get() ||
+            event.ingressStopEpoch < 0L ||
+            event.ingressStopEpoch != epochAtEmit
+        ) {
+            invalidateReplyHandle(tokenId)
+            return false
+        }
         val canStoreHandle = replyAction != null && tokenId != null && !event.isGroupConversation
         if (canStoreHandle) {
             pruneOldReplies()
@@ -71,12 +87,24 @@ object TriggerEventBus : CommandInputSource {
                 senderDisplay = event.senderDisplay,
                 sourceType = event.sourceType,
                 isGroupConversation = false,
-                createdSeq = MonotonicSequenceClock.next()
+                createdSeq = MonotonicSequenceClock.next(),
+                createdStopEpoch = event.ingressStopEpoch
             )
         }
-        if (!_events.tryEmit(event) && canStoreHandle) {
+        val emitted = _events.tryEmit(event)
+        if (!emitted && canStoreHandle) {
             replyHandles.remove(tokenId)
         }
+        val epochAfterEmit = EmergencyStopRegistry.currentStopEpoch()
+        if (epochAfterEmit != event.ingressStopEpoch) {
+            invalidateReplyHandle(tokenId)
+            return false
+        }
+        return emitted
+    }
+
+    fun invalidateHandlesBeforeStopEpoch(cutoffStopEpoch: Long) {
+        replyHandles.entries.removeIf { it.value.createdStopEpoch < cutoffStopEpoch }
     }
 
     fun consumeReplyHandle(tokenId: String): ReplyHandle? {
@@ -650,6 +678,19 @@ class DeterministicResponder(
         }
     }
 
+    suspend fun sendAuthorizedOutboundSms(
+        phoneNumber: String?,
+        messageText: String,
+        senderIdentityVerified: Boolean,
+        liveAuthCheck: suspend () -> EffectiveAuthorization?
+    ): ReplyDispatchResult {
+        val preAuth = liveAuthCheck()
+        if (preAuth == null || !PermissionPolicy.canFallbackToCarrierSms(TriggerSourceType.NOTIFICATION_SMS, preAuth)) {
+            return ReplyDispatchResult.Withheld("Outbound carrier SMS is not authorized.")
+        }
+        return dispatchAuthorizedSms(phoneNumber, messageText, senderIdentityVerified, liveAuthCheck)
+    }
+
     private suspend fun dispatchAuthorizedSms(
         phoneNumber: String?,
         messageText: String,
@@ -668,8 +709,8 @@ class DeterministicResponder(
             return ReplyDispatchResult.Withheld("No valid phone number available for SMS.")
         }
         val liveAuth = liveAuthCheck()
-        if (liveAuth == null || !liveAuth.automatedReplyAuthorized) {
-            return ReplyDispatchResult.Withheld("Authorization revoked before SMS dispatch.")
+        if (liveAuth == null || !liveAuth.automatedReplyAuthorized || !liveAuth.smsFallbackAuthorized) {
+            return ReplyDispatchResult.Withheld("Authorization revoked or SMS opt-in missing before SMS dispatch.")
         }
         return if (smsDispatcher(digitsOnly, messageText)) {
             ReplyDispatchResult.SentCarrierSms
@@ -832,6 +873,7 @@ open class AegiraNotificationListenerService : NotificationListenerService() {
         }
         val replyTokenId = if (replyAction != null) UUID.randomUUID().toString() else null
 
+        val ingressEpoch = EmergencyStopRegistry.currentStopEpoch()
         val event = RawTriggerEvent(
             eventId = "${posted.key}:${posted.postTime}",
             packageName = pkg,
@@ -841,7 +883,8 @@ open class AegiraNotificationListenerService : NotificationListenerService() {
             messageText = text,
             receivedAtMs = System.currentTimeMillis(),
             replyTokenId = replyTokenId,
-            isGroupConversation = isGroupChat
+            isGroupConversation = isGroupChat,
+            ingressStopEpoch = ingressEpoch
         )
         TriggerEventBus.emit(event, replyAction)
     }

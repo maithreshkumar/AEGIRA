@@ -322,4 +322,122 @@ class PermissionPolicyTest {
             AegiraErrors.safeFailureReplyText(AegiraErrors.safetyBlocked("denied"))
         )
     }
+
+    @Test
+    fun skillConfigDefaultsAllCapabilitiesToDeniedAndSendMessageEnforcesSelfTarget() {
+        val defaultCfg = SkillConfig()
+        assertFalse(defaultCfg.flashlightEnabled)
+        assertFalse(defaultCfg.mobileDataEnabled)
+        assertFalse(defaultCfg.statusAndLocationEnabled)
+        assertFalse(defaultCfg.callingAndNavigationEnabled)
+        assertFalse(defaultCfg.messagingEnabled)
+        assertFalse(defaultCfg.emergencyAccessEnabled)
+        assertTrue(defaultCfg.enabledCapabilities().isEmpty())
+
+        val auth = PermissionPolicy.authorize(
+            contactCapabilities = setOf(ContactCapability.SEND_MESSAGES),
+            globalCapabilities = SkillConfig(messagingEnabled = true).enabledCapabilities(),
+            isDeviceLocked = false
+        )
+        assertTrue(ActionType.SEND_MESSAGE in auth.allowedActions)
+
+        // Valid SELF_REQUESTER
+        assertNull(
+            PermissionPolicy.validateStep(
+                step = ActionStep(
+                    index = 0,
+                    type = ActionType.SEND_MESSAGE,
+                    label = "Reply self",
+                    targetQuery = "SELF",
+                    recipientType = MessageRecipientType.SELF_REQUESTER,
+                    messageBody = "hi"
+                ),
+                precedingPrimaryAction = null,
+                allowedActions = auth.allowedActions,
+                isDeviceLocked = false
+            )
+        )
+
+        // SELF_REQUESTER hijacked with non-SELF targetQuery -> blocked
+        assertNotNull(
+            PermissionPolicy.validateStep(
+                step = ActionStep(
+                    index = 0,
+                    type = ActionType.SEND_MESSAGE,
+                    label = "Hijack",
+                    targetQuery = "Alice",
+                    recipientType = MessageRecipientType.SELF_REQUESTER,
+                    messageBody = "hi"
+                ),
+                precedingPrimaryAction = null,
+                allowedActions = auth.allowedActions,
+                isDeviceLocked = false
+            )
+        )
+
+        // NAMED_CONTACT with "SELF" or empty query or blank body -> blocked
+        assertNotNull(
+            PermissionPolicy.validateStep(
+                step = ActionStep(
+                    index = 0,
+                    type = ActionType.SEND_MESSAGE,
+                    label = "Bad named",
+                    targetQuery = "SELF",
+                    recipientType = MessageRecipientType.NAMED_CONTACT,
+                    messageBody = "hi"
+                ),
+                precedingPrimaryAction = null,
+                allowedActions = auth.allowedActions,
+                isDeviceLocked = false
+            )
+        )
+        assertNotNull(
+            PermissionPolicy.validateStep(
+                step = ActionStep(
+                    index = 0,
+                    type = ActionType.SEND_MESSAGE,
+                    label = "Missing body",
+                    targetQuery = "Dad",
+                    recipientType = MessageRecipientType.NAMED_CONTACT,
+                    messageBody = "   "
+                ),
+                precedingPrimaryAction = null,
+                allowedActions = auth.allowedActions,
+                isDeviceLocked = false
+            )
+        )
+        // Redacted credential placeholder must NEVER be allowed in outbound SEND_MESSAGE
+        assertNotNull(
+            PermissionPolicy.validateStep(
+                step = ActionStep(
+                    index = 0,
+                    type = ActionType.SEND_MESSAGE,
+                    label = "Leak pin",
+                    targetQuery = "Dad",
+                    recipientType = MessageRecipientType.NAMED_CONTACT,
+                    messageBody = "pin is [PIN_REDACTED]"
+                ),
+                precedingPrimaryAction = null,
+                allowedActions = auth.allowedActions,
+                isDeviceLocked = false
+            )
+        )
+
+        // Valid NAMED_CONTACT
+        assertNull(
+            PermissionPolicy.validateStep(
+                step = ActionStep(
+                    index = 0,
+                    type = ActionType.SEND_MESSAGE,
+                    label = "Msg Dad",
+                    targetQuery = "Dad",
+                    recipientType = MessageRecipientType.NAMED_CONTACT,
+                    messageBody = "I am fine"
+                ),
+                precedingPrimaryAction = null,
+                allowedActions = auth.allowedActions,
+                isDeviceLocked = false
+            )
+        )
+    }
 }

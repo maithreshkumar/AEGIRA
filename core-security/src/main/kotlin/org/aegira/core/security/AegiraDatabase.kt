@@ -29,7 +29,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
 import org.aegira.core.model.ActivityEntry
 import org.aegira.core.model.ActivityOutcome
 import org.aegira.core.model.AegiraError
@@ -160,7 +164,7 @@ interface SkillConfigDao {
         ActivityLogEntity::class,
         SkillConfigEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = true
 )
 /**
@@ -169,7 +173,7 @@ interface SkillConfigDao {
  * - Schemas 1.json, 2.json, and 3.json are manually reconstructed fixtures derived from
  *   HEAD (v3, baseline commit c5336c7 with exportSchema=false) and historical migration SQL,
  *   not authentic exports from historical pre-v3 releases.
- * - Schemas 4.json and 5.json are exported directly by Room KSP.
+ * - Schemas 4.json, 5.json, and 6.json are exported directly by Room KSP.
  * - trusted_contacts has only PRIMARY KEY(id) and zero secondary indexes.
  */
 abstract class AegiraDatabase : RoomDatabase() {
@@ -265,12 +269,101 @@ abstract class AegiraDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Conservative v5 -> v6 migration:
+         * Normalizes any legacy/missing/partial/corrupt `skill_config` row into an explicit complete
+         * canonical JSON object where missing or unreadable capability keys resolve to DENIED (false).
+         * Preserves valid legacy preference flags and strips obsolete `wakeAliases`.
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val rows = mutableListOf<Pair<Int, String>>()
+                db.query("SELECT id, configJson FROM skill_config").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        rows += cursor.getInt(0) to (cursor.getString(1) ?: "")
+                    }
+                }
+                if (rows.isEmpty()) {
+                    db.execSQL(
+                        "INSERT OR REPLACE INTO skill_config (id, configJson) VALUES (1, ?)",
+                        arrayOf(DENY_ALL_SKILL_CONFIG_JSON)
+                    )
+                    return
+                }
+                for ((rowId, rawJson) in rows) {
+                    db.execSQL(
+                        "INSERT OR REPLACE INTO skill_config (id, configJson) VALUES (?, ?)",
+                        arrayOf<Any>(rowId, normalizeLegacySkillConfigJson(rawJson))
+                    )
+                }
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration> = arrayOf(
             MIGRATION_1_2,
             MIGRATION_2_3,
             MIGRATION_3_4,
-            MIGRATION_4_5
+            MIGRATION_4_5,
+            MIGRATION_5_6
         )
+
+        private val migrationJson = Json { ignoreUnknownKeys = false; encodeDefaults = true }
+        private val MIGRATION_LEGACY_ALLOWED_KEYS = setOf(
+            "flashlightEnabled",
+            "mobileDataEnabled",
+            "statusAndLocationEnabled",
+            "callingAndNavigationEnabled",
+            "messagingEnabled",
+            "emergencyAccessEnabled",
+            "idleGraceSeconds",
+            "useMockPlannerUntilModelImported",
+            "darkThemeEnabled",
+            "wakeAliases"
+        )
+        private val DENY_ALL_SKILL_CONFIG_JSON = migrationJson.encodeToString(SkillConfig())
+
+        internal fun normalizeLegacySkillConfigJson(rawJson: String): String {
+            val parsed = runCatching { Json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+                ?: return DENY_ALL_SKILL_CONFIG_JSON
+            if (parsed.isEmpty()) return DENY_ALL_SKILL_CONFIG_JSON
+            if (parsed.keys.any { it !in MIGRATION_LEGACY_ALLOWED_KEYS }) return DENY_ALL_SKILL_CONFIG_JSON
+            if (parsed.keys.all { it == "wakeAliases" }) return DENY_ALL_SKILL_CONFIG_JSON
+
+            fun strictBoolOrDefault(key: String, defaultValue: Boolean): Boolean? {
+                val elem = parsed[key] ?: return defaultValue
+                val prim = elem as? JsonPrimitive ?: return null
+                if (prim.isString) return null
+                return prim.booleanOrNull
+            }
+
+            fun strictIdleOrDefault(): Int? {
+                val elem = parsed["idleGraceSeconds"] ?: return 45
+                val prim = elem as? JsonPrimitive ?: return null
+                if (prim.isString) return null
+                val v = prim.intOrNull ?: return null
+                return if (v in 1..600) v else null
+            }
+
+            parsed["wakeAliases"]?.let { aliases ->
+                if (aliases !is JsonArray || aliases.any { it !is JsonPrimitive || !it.isString }) {
+                    return DENY_ALL_SKILL_CONFIG_JSON
+                }
+            }
+
+            val normalized = SkillConfig(
+                flashlightEnabled = strictBoolOrDefault("flashlightEnabled", false) ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                mobileDataEnabled = strictBoolOrDefault("mobileDataEnabled", false) ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                statusAndLocationEnabled = strictBoolOrDefault("statusAndLocationEnabled", false) ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                callingAndNavigationEnabled = strictBoolOrDefault("callingAndNavigationEnabled", false) ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                messagingEnabled = strictBoolOrDefault("messagingEnabled", false) ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                emergencyAccessEnabled = strictBoolOrDefault("emergencyAccessEnabled", false) ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                idleGraceSeconds = strictIdleOrDefault() ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                useMockPlannerUntilModelImported = strictBoolOrDefault("useMockPlannerUntilModelImported", true)
+                    ?: return DENY_ALL_SKILL_CONFIG_JSON,
+                darkThemeEnabled = strictBoolOrDefault("darkThemeEnabled", false) ?: return DENY_ALL_SKILL_CONFIG_JSON
+            )
+            return migrationJson.encodeToString(normalized)
+        }
 
         fun getInstance(context: Context): AegiraDatabase =
             instance ?: synchronized(this) {
@@ -661,38 +754,100 @@ class AegiraVaultRepository(
         return updated
     }
 
+    /**
+     * Authoritative fail-closed decoder for [resolveLiveAuthorization]:
+     * - Returns null if config row is missing (`entity == null`), empty, partial (missing ANY
+     *   required capability key), contains unknown keys, contains null/wrong-type values, or is
+     *   unreadable/corrupt JSON.
+     */
     private fun decodeStrictSkillConfig(entity: SkillConfigEntity?): SkillConfig? {
-        entity ?: return SkillConfig()
-        return runCatching {
-            val parsed = json.parseToJsonElement(entity.configJson) as? JsonObject ?: return null
-            if (parsed.keys.none { it in KNOWN_SKILL_CONFIG_KEYS }) return null
-            json.decodeFromString<SkillConfig>(entity.configJson)
-        }.getOrNull()
+        entity ?: return null
+        val parsed = runCatching { json.parseToJsonElement(entity.configJson) as? JsonObject }.getOrNull()
+            ?: return null
+        if (parsed.keys.any { it !in ALLOWED_SKILL_CONFIG_KEYS }) return null
+        if (REQUIRED_CAPABILITY_KEYS.any { it !in parsed.keys }) return null
+
+        fun strictBoolean(key: String): Boolean? {
+            val prim = parsed[key] as? JsonPrimitive ?: return null
+            if (prim.isString) return null
+            return prim.booleanOrNull
+        }
+
+        fun strictOptionalBoolean(key: String, default: Boolean): Boolean? {
+            val elem = parsed[key] ?: return default
+            val prim = elem as? JsonPrimitive ?: return null
+            if (prim.isString) return null
+            return prim.booleanOrNull
+        }
+
+        fun strictOptionalIdle(): Int? {
+            val elem = parsed["idleGraceSeconds"] ?: return 45
+            val prim = elem as? JsonPrimitive ?: return null
+            if (prim.isString) return null
+            val v = prim.intOrNull ?: return null
+            return if (v in 1..600) v else null
+        }
+
+        return SkillConfig(
+            flashlightEnabled = strictBoolean("flashlightEnabled") ?: return null,
+            mobileDataEnabled = strictBoolean("mobileDataEnabled") ?: return null,
+            statusAndLocationEnabled = strictBoolean("statusAndLocationEnabled") ?: return null,
+            callingAndNavigationEnabled = strictBoolean("callingAndNavigationEnabled") ?: return null,
+            messagingEnabled = strictBoolean("messagingEnabled") ?: return null,
+            emergencyAccessEnabled = strictBoolean("emergencyAccessEnabled") ?: return null,
+            idleGraceSeconds = strictOptionalIdle() ?: return null,
+            useMockPlannerUntilModelImported = strictOptionalBoolean("useMockPlannerUntilModelImported", true)
+                ?: return null,
+            darkThemeEnabled = strictOptionalBoolean("darkThemeEnabled", false) ?: return null
+        )
     }
 
     private companion object {
-        val KNOWN_SKILL_CONFIG_KEYS = setOf(
+        val REQUIRED_CAPABILITY_KEYS = setOf(
             "flashlightEnabled",
             "mobileDataEnabled",
             "statusAndLocationEnabled",
             "callingAndNavigationEnabled",
             "messagingEnabled",
-            "emergencyAccessEnabled",
+            "emergencyAccessEnabled"
+        )
+        val ALLOWED_SKILL_CONFIG_KEYS = REQUIRED_CAPABILITY_KEYS + setOf(
             "idleGraceSeconds",
             "useMockPlannerUntilModelImported",
             "darkThemeEnabled"
         )
     }
 
-    private fun decodeSkillConfigFailClosed(entity: SkillConfigEntity?): SkillConfig =
-        decodeStrictSkillConfig(entity) ?: SkillConfig(
+    private fun decodeSkillConfigFailClosed(entity: SkillConfigEntity?): SkillConfig {
+        decodeStrictSkillConfig(entity)?.let { return it }
+        val parsed = entity?.configJson?.let { raw ->
+            runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+        }
+        val safeDarkTheme = (parsed?.get("darkThemeEnabled") as? JsonPrimitive)
+            ?.takeIf { !it.isString }
+            ?.booleanOrNull
+            ?: false
+        val safeUseMock = (parsed?.get("useMockPlannerUntilModelImported") as? JsonPrimitive)
+            ?.takeIf { !it.isString }
+            ?.booleanOrNull
+            ?: true
+        val safeIdle = (parsed?.get("idleGraceSeconds") as? JsonPrimitive)
+            ?.takeIf { !it.isString }
+            ?.intOrNull
+            ?.takeIf { it in 1..600 }
+            ?: 45
+        return SkillConfig(
             flashlightEnabled = false,
             mobileDataEnabled = false,
             statusAndLocationEnabled = false,
             callingAndNavigationEnabled = false,
             messagingEnabled = false,
-            emergencyAccessEnabled = false
+            emergencyAccessEnabled = false,
+            idleGraceSeconds = safeIdle,
+            useMockPlannerUntilModelImported = safeUseMock,
+            darkThemeEnabled = safeDarkTheme
         )
+    }
 
     private fun toDomain(entity: TrustedContactEntity): TrustedContact {
         var integrityError = false

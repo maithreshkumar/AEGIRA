@@ -80,9 +80,38 @@ object InputSanitizer {
     const val MAX_COMMAND_LENGTH = 280
 
     private val invisibleCharsRegex = Regex(
-        "[\\u00AD\\u061C\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\p{Cc}&&[^\\n\\t]]"
+        "[\\u00AD\\u034F\\u061C\\u115F\\u1160\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\u3164\\uFEFF\\uFFA0\\p{Cc}&&[^\\n\\t]]"
     )
     private val whitespaceRegex = Regex("\\s+")
+
+    /**
+     * Returns true if [raw] contains ANY prohibited invisible, format (`Cf`), control (`Cc` other
+     * than tab/LF/CR), bidirectional, soft-hyphen, Hangul filler, exotic whitespace, or unpaired
+     * surrogate character. Used on raw incoming notification text strictly BEFORE sanitization so
+     * stripped characters can never turn a malformed wake phrase into a valid command.
+     */
+    fun containsProhibitedRawChars(raw: String?): Boolean {
+        if (raw == null) return true
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 >= raw.length || !Character.isLowSurrogate(raw[i + 1])) return true
+                i += 2
+                continue
+            }
+            if (Character.isLowSurrogate(ch)) return true
+
+            val type = Character.getType(ch)
+            if (type == Character.FORMAT.toInt()) return true
+            if (type == Character.CONTROL.toInt() && ch != '\t' && ch != '\n' && ch != '\r') return true
+            if (type == Character.SPACE_SEPARATOR.toInt() && ch != ' ' && ch != '\u00A0') return true
+            if (type == Character.LINE_SEPARATOR.toInt() || type == Character.PARAGRAPH_SEPARATOR.toInt()) return true
+            if (ch == '\u034F' || ch == '\u115F' || ch == '\u1160' || ch == '\u3164' || ch == '\uFFA0') return true
+            i += 1
+        }
+        return false
+    }
 
     fun sanitize(raw: String, maxLength: Int = MAX_COMMAND_LENGTH): String {
         val cleaned = raw
@@ -97,41 +126,25 @@ object InputSanitizer {
 /**
  * Deterministic anchored wake-phrase matcher enforcing the approved specification:
  * - Only accepts exact "Hey AEGIRA" (case-insensitive) at the start of eligible messages.
+ * - Rejects prohibited Unicode/control/format/bidi characters directly on the raw input.
  * - Allows normal whitespace variations and normal punctuation/whitespace immediately after the phrase.
  * - Rejects bare "AEGIRA", alternate greetings ("Hi/Hello/Ok/Okay/Dear AEGIRA"), phonetic aliases,
  *   configurable alias expansion, leading punctuation/emojis, mid-sentence wake phrases, and
  *   malformed/null inputs.
  */
 object WakePhraseMatcher {
-    private val malformedCharRegex = Regex("[\\p{Cc}\\p{Cf}&&[^\\n\\r\\t]]")
     private val outerWhitespaceRegex = Regex("^[ \\t\\r\\n\\u00A0]+|[ \\t\\r\\n\\u00A0]+$")
     private val exactWakeRegex = Regex(
         "^hey[ \\t\\r\\n\\u00A0]+aegira(?![\\p{L}\\p{N}_])(?:[ \\t\\r\\n\\u00A0]*[,.:;!?]+[ \\t\\r\\n\\u00A0\\-]*|[ \\t\\r\\n\\u00A0]+(?:-[ \\t\\r\\n\\u00A0]+)?|$)(.*)$",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
 
-    private fun hasUnpairedSurrogate(text: String): Boolean {
-        var i = 0
-        while (i < text.length) {
-            val ch = text[i]
-            if (Character.isHighSurrogate(ch)) {
-                if (i + 1 >= text.length || !Character.isLowSurrogate(text[i + 1])) return true
-                i += 2
-            } else if (Character.isLowSurrogate(ch)) {
-                return true
-            } else {
-                i += 1
-            }
-        }
-        return false
-    }
-
-    fun extractCommandIfInvoked(sanitizedText: String?): String? {
-        if (sanitizedText.isNullOrEmpty()) return null
-        if (hasUnpairedSurrogate(sanitizedText) || malformedCharRegex.containsMatchIn(sanitizedText)) {
+    fun extractCommandIfInvoked(rawOrSanitizedText: String?): String? {
+        if (rawOrSanitizedText.isNullOrEmpty()) return null
+        if (InputSanitizer.containsProhibitedRawChars(rawOrSanitizedText)) {
             return null
         }
-        val trimmed = outerWhitespaceRegex.replace(sanitizedText, "")
+        val trimmed = outerWhitespaceRegex.replace(rawOrSanitizedText, "")
         if (trimmed.isEmpty()) return null
         val match = exactWakeRegex.matchEntire(trimmed) ?: return null
         val remainder = outerWhitespaceRegex.replace(match.groupValues.getOrNull(1).orEmpty(), "")

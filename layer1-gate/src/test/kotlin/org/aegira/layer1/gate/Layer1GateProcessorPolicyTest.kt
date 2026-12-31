@@ -425,13 +425,9 @@ class Layer1GateProcessorPolicyTest {
             capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT)
         )
         vault.saveContact(mom, plainCodeWord = null)
-        // Simulate a legacy stored SkillConfigEntity containing alternate aliases in JSON
-        db.skillConfig().upsert(
-            org.aegira.core.security.SkillConfigEntity(
-                id = 1,
-                configJson = """{"flashlightEnabled":true,"wakeAliases":["ajira","ajeera","jarvis"]}"""
-            )
-        )
+        // Valid v6 config JSON (explicitly all 6 capability flags) enables flashlight for strict "Hey AEGIRA" test
+        val strictTorchOnConfig = """{"flashlightEnabled":true,"mobileDataEnabled":false,"statusAndLocationEnabled":false,"callingAndNavigationEnabled":false,"messagingEnabled":false,"emergencyAccessEnabled":false,"idleGraceSeconds":45,"useMockPlannerUntilModelImported":true,"darkThemeEnabled":true}"""
+        db.skillConfig().upsert(org.aegira.core.security.SkillConfigEntity(id = 1, configJson = strictTorchOnConfig))
 
         val validCases = listOf(
             "Hey AEGIRA turn on flashlight",
@@ -443,6 +439,17 @@ class Layer1GateProcessorPolicyTest {
             val res = processor.evaluate(evt, bypassIdleCheck = true, isLockedOverride = false)
             assertTrue("Expected Passed for '$msg'", res is GateDecision.Passed)
         }
+
+        // Legacy row containing unsupported wakeAliases key ALSO fails closed at v6 config decoder & WakePhraseMatcher
+        db.skillConfig().upsert(
+            org.aegira.core.security.SkillConfigEntity(
+                id = 1,
+                configJson = """{"flashlightEnabled":true,"wakeAliases":["ajira","ajeera","jarvis"]}"""
+            )
+        )
+        val aliasEvt = smsEvent("Hey Jarvis turn on flashlight", id = "alias-legacy-cfg")
+        assertTrue(processor.evaluate(aliasEvt, bypassIdleCheck = true, isLockedOverride = false) is GateDecision.SilentDrop)
+        db.skillConfig().upsert(org.aegira.core.security.SkillConfigEntity(id = 1, configJson = strictTorchOnConfig))
 
         val rejectedCases = listOf(
             "AEGIRA turn on flashlight",
@@ -480,6 +487,62 @@ class Layer1GateProcessorPolicyTest {
             val res = processor.evaluate(evt, bypassIdleCheck = true, isLockedOverride = false)
             assertTrue("Expected SilentDrop for '$msg' but got $res", res is GateDecision.SilentDrop)
             assertFalse("ReplyHandle must be invalidated for '$msg'", TriggerEventBus.hasReplyHandle(token))
+        }
+    }
+
+    @Test
+    fun rawUnicodeInvisibleFormatBidiAndSurrogateCharsAreRejectedBeforeSanitization() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val mom = TrustedContact(
+            id = "c-h02-raw",
+            contactLookupKey = "k-h02",
+            displayName = "Mother",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.TOGGLE_FLASHLIGHT)
+        )
+        vault.saveContact(mom, plainCodeWord = null)
+        vault.saveSkillConfig(SkillConfig(flashlightEnabled = true))
+
+        // Valid baseline with ordinary spaces/punctuation still passes end-to-end
+        val ok = processor.evaluate(smsEvent("  Hey   AEGIRA:  turn on flashlight", id = "h02-ok"), bypassIdleCheck = true, isLockedOverride = false)
+        assertTrue(ok is GateDecision.Passed)
+
+        // All raw invisible / bidi / soft-hyphen / Hangul filler / format / surrogate / quoted attacks MUST be rejected
+        // BEFORE InputSanitizer strips them into "Hey AEGIRA ..."
+        val bypassPayloads = listOf(
+            "Hey\u200B AEGIRA turn on flashlight",          // ZERO WIDTH SPACE inside wake word
+            "Hey \u200DAEGIRA turn on flashlight",          // ZWJ inside wake phrase
+            "Hey\uFEFF AEGIRA turn on flashlight",          // BOM inside wake word
+            "\u202EHey AEGIRA turn on flashlight",          // BIDI RLO leading
+            "Hey\u202C AEGIRA turn on flashlight",          // BIDI POP inside
+            "Hey \u061CAEGIRA turn on flashlight",          // Arabic Letter Mark (Cf)
+            "Hey\u00AD AEGIRA turn on flashlight",          // Soft hyphen
+            "\u3164Hey AEGIRA turn on flashlight",          // Hangul filler
+            "Hey\u200BA\u200CE\u200DGIRA turn on flashlight", // Multiple invisible format chars
+            "Hey AEGIRA turn on flashlight\u200B",          // Trailing invisible char
+            "Hey AEGIRA turn on flash\u200Blight",          // Invisible char inside command after wake
+            "Hey\uD800 AEGIRA turn on flashlight",          // Unpaired UTF-16 surrogate
+            "> Hey AEGIRA turn on flashlight",              // Quoted line
+            "Fwd: Hey AEGIRA turn on flashlight"            // Forwarded
+        )
+        val dummy = dummyReplyAction(ctx)
+        bypassPayloads.forEachIndexed { idx, payload ->
+            val token = "tok-h02-$idx"
+            val evt = RawTriggerEvent(
+                eventId = "h02-bad-$idx",
+                packageName = "com.google.android.apps.messaging",
+                sourceType = TriggerSourceType.NOTIFICATION_SMS,
+                senderDisplay = "Mother",
+                senderAddress = "+919876543210",
+                messageText = payload,
+                receivedAtMs = System.currentTimeMillis(),
+                replyTokenId = token
+            )
+            TriggerEventBus.emit(evt, dummy)
+            val res = processor.evaluate(evt, bypassIdleCheck = true, isLockedOverride = false)
+            assertTrue("H02 raw payload index $idx MUST be rejected before sanitization: $res", res is GateDecision.SilentDrop)
+            assertFalse("ReplyHandle must be invalidated for H02 payload $idx", TriggerEventBus.hasReplyHandle(token))
         }
     }
 }

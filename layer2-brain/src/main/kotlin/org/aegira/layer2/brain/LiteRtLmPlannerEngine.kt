@@ -55,6 +55,7 @@ class LiteRtLmPlannerEngine(
     private fun buildCompactPayload(envelope: CommandEnvelope): String = buildJsonObject {
         put("cmd", envelope.sanitizedCommand)
         if (envelope.requesterName.isNotBlank()) put("from", envelope.requesterName)
+        put("selfTarget", "SELF")
         putJsonArray("allowed") {
             envelope.allowedActions.forEach { add(it.name) }
         }

@@ -72,15 +72,25 @@ class Layer1GateProcessor(
             return GateDecision.SilentDrop(SilentDropReason.GROUP_CONVERSATION)
         }
 
-        // 3. Sanitize input (strips invisible Unicode / bidi / control chars) and block quoted/forwarded content.
-        val sanitized = InputSanitizer.sanitize(event.messageText)
-        if (sanitized.isEmpty()) {
+        // 3. Reject empty, quoted/forwarded messages, OR raw prohibited Unicode/control/format
+        //    characters strictly BEFORE sanitization so stripped invisible characters can never
+        //    normalize an invalid wake phrase into a valid command.
+        if (event.messageText.isBlank()) {
             TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
             return GateDecision.SilentDrop(SilentDropReason.EMPTY_TEXT)
         }
-        if (QuotedMessageGuard.isQuotedOrForwarded(event.messageText, sanitized)) {
+        val sanitizedForQuoteCheck = InputSanitizer.sanitize(event.messageText)
+        if (sanitizedForQuoteCheck.isEmpty()) {
+            TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
+            return GateDecision.SilentDrop(SilentDropReason.EMPTY_TEXT)
+        }
+        if (QuotedMessageGuard.isQuotedOrForwarded(event.messageText, sanitizedForQuoteCheck)) {
             TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
             return GateDecision.SilentDrop(SilentDropReason.QUOTED_OR_FORWARDED)
+        }
+        if (InputSanitizer.containsProhibitedRawChars(event.messageText)) {
+            TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
+            return GateDecision.SilentDrop(SilentDropReason.WAKE_PHRASE_MISS)
         }
 
         // 4. Transactional vault snapshot prevents torn reads across SkillConfig, Contacts, and Anchors.
@@ -88,12 +98,13 @@ class Layer1GateProcessor(
         val config = vaultSnapshot.config
         val contacts = vaultSnapshot.enabledContactsWithHashes
 
-        // 5. Deterministic anchored wake-phrase check (strictly "Hey AEGIRA" at start)
-        val afterWake = WakePhraseMatcher.extractCommandIfInvoked(sanitized)
-        if (afterWake == null) {
+        // 5. Deterministic anchored wake-phrase check on RAW notification text (strictly "Hey AEGIRA" at start)
+        val rawAfterWake = WakePhraseMatcher.extractCommandIfInvoked(event.messageText)
+        if (rawAfterWake == null) {
             TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
             return GateDecision.SilentDrop(SilentDropReason.WAKE_PHRASE_MISS)
         }
+        val afterWake = InputSanitizer.sanitize(rawAfterWake)
 
         // 6. Match Trusted People Allowlist + strict sender identity + optional secret code word
         val allowDryRunDisplay = event.sourceType == TriggerSourceType.DRY_RUN_TEST

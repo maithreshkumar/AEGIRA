@@ -54,7 +54,8 @@ data class RawTriggerEvent(
     val messageText: String,
     val receivedAtMs: Long,
     val replyTokenId: String? = null,
-    val isGroupConversation: Boolean = false
+    val isGroupConversation: Boolean = false,
+    val ingressStopEpoch: Long = EmergencyStopRegistry.currentStopEpoch()
 )
 
 @Serializable
@@ -218,10 +219,10 @@ data class ActivityEntry(
 
 @Serializable
 data class SkillConfig(
-    val flashlightEnabled: Boolean = true,
-    val mobileDataEnabled: Boolean = true,
-    val statusAndLocationEnabled: Boolean = true,
-    val callingAndNavigationEnabled: Boolean = true,
+    val flashlightEnabled: Boolean = false,
+    val mobileDataEnabled: Boolean = false,
+    val statusAndLocationEnabled: Boolean = false,
+    val callingAndNavigationEnabled: Boolean = false,
     val messagingEnabled: Boolean = false,
     val emergencyAccessEnabled: Boolean = false,
     val idleGraceSeconds: Int = 45,

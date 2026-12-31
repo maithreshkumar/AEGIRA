@@ -23,6 +23,7 @@ import org.aegira.core.model.AnchorRole
 import org.aegira.core.model.DesiredToggleState
 import org.aegira.core.model.EffectiveAuthorization
 import org.aegira.core.model.IconAnchor
+import org.aegira.core.model.MessageRecipientType
 import org.aegira.core.model.NavOp
 import org.aegira.core.model.NavStepDecision
 import org.aegira.core.model.PermissionPolicy
@@ -186,7 +187,8 @@ class GroundedActionExecutor(
         expectedPolicyRevision: Long? = null,
         expectedStopEpoch: Long? = null,
         liveAuthorizer: (suspend (Boolean) -> EffectiveAuthorization?)? = null,
-        navStepDecider: (suspend (goal: String, pkg: String, compactScreen: String, stepIdx: Int) -> Result<NavStepDecision>)? = null
+        navStepDecider: (suspend (goal: String, pkg: String, compactScreen: String, stepIdx: Int) -> Result<NavStepDecision>)? = null,
+        outboundMessageSender: (suspend (ActionStep) -> AegiraError?)? = null
     ): ExecutionResult {
         val stopEpochMismatch = expectedStopEpoch != null && AegiraAccessibilityBridge.currentStopEpoch() != expectedStopEpoch
         if (AegiraAccessibilityBridge.isStopOrRevoked() || stopEpochMismatch || !currentCoroutineContext().isActive) {
@@ -321,7 +323,8 @@ class GroundedActionExecutor(
                     isDryRun = (sourceType == TriggerSourceType.DRY_RUN_TEST),
                     tracker = tracker,
                     liveAuthCheck = { action -> checkStepLiveAuth(step, action) },
-                    navStepDecider = navStepDecider
+                    navStepDecider = navStepDecider,
+                    outboundMessageSender = outboundMessageSender
                 )
                 if (stepError != null) {
                     if (stepError.code == AegiraErrorCode.SAFETY_POLICY_BLOCKED ||
@@ -403,7 +406,8 @@ class GroundedActionExecutor(
         isDryRun: Boolean,
         tracker: StepExecutionTracker,
         liveAuthCheck: suspend (ActionType) -> AegiraError?,
-        navStepDecider: (suspend (goal: String, pkg: String, compactScreen: String, stepIdx: Int) -> Result<NavStepDecision>)?
+        navStepDecider: (suspend (goal: String, pkg: String, compactScreen: String, stepIdx: Int) -> Result<NavStepDecision>)?,
+        outboundMessageSender: (suspend (ActionStep) -> AegiraError?)?
     ): AegiraError? {
         return when (step.type) {
             ActionType.ABORT -> AegiraErrors.safetyBlocked("The request could not be completed safely.")
@@ -526,6 +530,23 @@ class GroundedActionExecutor(
                     shouldDial = (step.type == ActionType.CALL_CONTACT && !isDryRun),
                     liveAuthCheck = { liveAuthCheck(step.type) }
                 )
+            }
+
+            ActionType.SEND_MESSAGE -> {
+                liveAuthCheck(ActionType.SEND_MESSAGE)?.let { return it }
+                val recipientType = step.recipientType
+                    ?: return AegiraErrors.safetyBlocked("SEND_MESSAGE requires recipientType.")
+                val body = step.messageBody?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return AegiraErrors.safetyBlocked("SEND_MESSAGE requires a non-empty messageBody.")
+                if (recipientType == MessageRecipientType.SELF_REQUESTER &&
+                    step.targetQuery != null &&
+                    !step.targetQuery.equals("SELF", ignoreCase = true)
+                ) {
+                    return AegiraErrors.safetyBlocked("SELF_REQUESTER message cannot target another contact.")
+                }
+                val sender = outboundMessageSender
+                    ?: return AegiraErrors.safetyBlocked("No authorized message sender configured.")
+                sender(step.copy(messageBody = body))
             }
 
             ActionType.NAVIGATE_PHONE -> {
@@ -662,6 +683,8 @@ class GroundedActionExecutor(
                 }
                 null
             }
+
+            ActionType.SEND_MESSAGE -> null
 
             ActionType.OPEN_QUICK_SETTINGS,
             ActionType.TAP_ANCHOR,

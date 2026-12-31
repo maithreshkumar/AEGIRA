@@ -165,6 +165,7 @@ private fun AegiraRootScreen(runtime: AegiraRuntime, config: SkillConfig) {
     val activity by runtime.vault.observeActivity().collectAsState(initial = emptyList())
     val lastError by runtime.lastError.collectAsState()
     val activeBanner by runtime.activeBanner.collectAsState()
+    val emergencyStopLatched by runtime.emergencyStopLatched.collectAsState()
     val importedModel by runtime.importedModel.collectAsState()
     val keystoreStatus by runtime.keystoreStatus.collectAsState()
     val cipherWarning by runtime.vault.cipherIntegrityWarning.collectAsState()
@@ -235,6 +236,7 @@ private fun AegiraRootScreen(runtime: AegiraRuntime, config: SkillConfig) {
                     cipherIntegrityWarning = cipherWarning,
                     lastError = lastError,
                     activeBanner = activeBanner,
+                    emergencyStopLatched = emergencyStopLatched,
                     onGoToPeople = { selectedTab = AegiraTab.PEOPLE }
                 )
                 AegiraTab.PEOPLE -> PeopleTab(runtime = runtime, contacts = contacts)
@@ -261,6 +263,7 @@ private fun ShieldTab(
     cipherIntegrityWarning: String?,
     lastError: org.aegira.core.model.AegiraError?,
     activeBanner: String?,
+    emergencyStopLatched: Boolean,
     onGoToPeople: () -> Unit
 ) {
     val context = LocalContext.current
@@ -286,15 +289,40 @@ private fun ShieldTab(
     ) {
         item {
             ShieldStatusHero(
-                isReady = ready,
-                headline = if (ready) "Ready & Listening" else "Finish Setup",
-                subtitle = if (ready) {
-                    "Lives strictly inside your phone. Steps in only when you are away."
-                } else {
-                    "Turn on the switches below so AEGIRA can help trusted family safely."
+                isReady = ready && !emergencyStopLatched,
+                headline = when {
+                    emergencyStopLatched -> "Emergency STOP Active"
+                    ready -> "Ready & Listening"
+                    else -> "Finish Setup"
+                },
+                subtitle = when {
+                    emergencyStopLatched -> "Automation is paused. Pre-stop notifications stay blocked until you resume here."
+                    ready -> "Lives strictly inside your phone. Steps in only when you are away."
+                    else -> "Turn on the switches below so AEGIRA can help trusted family safely."
                 },
                 badgeText = if (hasModel) "Gemma 4 E2B · Zero Memory" else "Dry-Run Planner Ready · No Internet"
             )
+        }
+
+        if (emergencyStopLatched) {
+            item {
+                SectionCard(containerColor = colors.errorContainer, borderColor = colors.error.copy(alpha = 0.55f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Rounded.Stop, null, tint = colors.error)
+                        Text(
+                            "Emergency STOP is active. New and queued requests are blocked until you resume manually.",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    AegiraPrimaryButton(
+                        text = "Resume Protection",
+                        icon = Icons.Rounded.PlayArrow,
+                        containerColor = colors.accent,
+                        onClick = { runtime.resumeAfterEmergencyStop() }
+                    )
+                }
+            }
         }
 
         if (activeBanner != null) {

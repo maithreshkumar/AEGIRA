@@ -362,18 +362,18 @@ class DatabaseMigrationAndVaultTest {
             // Expected fail-closed behavior
         }
 
-        // Downgrade path (6 -> 5) with no destructive fallback must throw rather than drop tables
-        val v5DbName = "test_downgrade_fail_closed.db"
-        extraDbFiles += context.getDatabasePath(v5DbName)
-        val v5Db = Room.databaseBuilder(context, AegiraDatabase::class.java, v5DbName)
+        // Downgrade path (7 -> 6) with no destructive fallback must throw rather than drop tables
+        val v7DbName = "test_downgrade_fail_closed.db"
+        extraDbFiles += context.getDatabasePath(v7DbName)
+        val v7Db = Room.databaseBuilder(context, AegiraDatabase::class.java, v7DbName)
             .addMigrations(*AegiraDatabase.ALL_MIGRATIONS)
             .allowMainThreadQueries()
             .build()
-        val sqliteDb = v5Db.openHelper.writableDatabase
-        sqliteDb.execSQL("PRAGMA user_version = 6")
-        v5Db.close()
+        val sqliteDb = v7Db.openHelper.writableDatabase
+        sqliteDb.execSQL("PRAGMA user_version = 7")
+        v7Db.close()
 
-        val downgradedDb = Room.databaseBuilder(context, AegiraDatabase::class.java, v5DbName)
+        val downgradedDb = Room.databaseBuilder(context, AegiraDatabase::class.java, v7DbName)
             .addMigrations(*AegiraDatabase.ALL_MIGRATIONS)
             .allowMainThreadQueries()
             .build()
@@ -854,16 +854,111 @@ class DatabaseMigrationAndVaultTest {
                 )
                 repo.updateSkillConfig { it.copy(statusAndLocationEnabled = enabledLoc) }
             }
-            // Final authoritative revocation: disable contact
-            repo.saveContact(baseContact.copy(enabled = false), plainCodeWord = null)
-            stopHammer.set(true)
+                // Final authoritative revocation: disable contact
+                repo.saveContact(baseContact.copy(enabled = false), plainCodeWord = null)
+                stopHammer.set(true)
+            }
+
+            writerJob.await()
+            readerJobs.awaitAll()
+            assertEquals(0, inconsistencies.get())
+            // Stale snapshot or revoked contact cannot succeed after final revocation
+            assertNull(repo.resolveLiveAuthorization("c-hammer", isDeviceLocked = false, expectedPolicyRevision = null))
+            assertNull(repo.resolveLiveAuthorization("c-hammer", isDeviceLocked = false, expectedPolicyRevision = 1L))
         }
 
-        writerJob.await()
-        readerJobs.awaitAll()
-        assertEquals(0, inconsistencies.get())
-        // Stale snapshot or revoked contact cannot succeed after final revocation
-        assertNull(repo.resolveLiveAuthorization("c-hammer", isDeviceLocked = false, expectedPolicyRevision = null))
-        assertNull(repo.resolveLiveAuthorization("c-hammer", isDeviceLocked = false, expectedPolicyRevision = 1L))
+        @Test
+        fun strictSkillConfigDecoderAndV5ToV6MigrationEnforceDenyAllDefaults() = runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val cipher = JvmAesGcmCipher()
+            val memDb = Room.inMemoryDatabaseBuilder(context, AegiraDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
+                .also { openedDbs += it }
+            val repo = AegiraVaultRepository(memDb, cipher)
+            val contact = TrustedContact(
+                id = "c-h03",
+                contactLookupKey = "k-h03",
+                displayName = "Mom",
+                phoneOrEmail = "+919876543210",
+                hasCodeWord = false,
+                capabilities = ContactCapability.entries.toSet(),
+                allowSmsFallback = true,
+                enabled = true
+            )
+            repo.saveContact(contact, plainCodeWord = null)
+
+            // 1. Missing skill_config row fails closed (no silent defaults!)
+            memDb.openHelper.writableDatabase.execSQL("DELETE FROM skill_config")
+            assertNull(repo.resolveLiveAuthorization(contact.id, isDeviceLocked = false))
+            assertTrue(repo.getSkillConfig().enabledCapabilities().isEmpty())
+
+            // 2. Partial JSON configs {"flashlightEnabled":false} and {"flashlightEnabled":true} MUST fail closed
+            memDb.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = """{"flashlightEnabled":false}"""))
+            assertNull(repo.resolveLiveAuthorization(contact.id, isDeviceLocked = false))
+            assertTrue(repo.getSkillConfig().enabledCapabilities().isEmpty())
+
+            memDb.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = """{"flashlightEnabled":true}"""))
+            assertNull(repo.resolveLiveAuthorization(contact.id, isDeviceLocked = false))
+            assertTrue(repo.getSkillConfig().enabledCapabilities().isEmpty())
+
+            // 3. Partial JSON with valid darkThemeEnabled preserves harmless UI pref while denying all 6 capabilities
+            memDb.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = """{"flashlightEnabled":true,"darkThemeEnabled":true,"idleGraceSeconds":90}"""))
+            assertNull(repo.resolveLiveAuthorization(contact.id, isDeviceLocked = false))
+            val uiSafeCfg = repo.getSkillConfig()
+            assertTrue(uiSafeCfg.enabledCapabilities().isEmpty())
+            assertTrue(uiSafeCfg.darkThemeEnabled)
+            assertEquals(90, uiSafeCfg.idleGraceSeconds)
+
+            // 4. Null / wrong types / invalid idleGraceSeconds / unknown keys fail closed
+            val allCapBase = """"mobileDataEnabled":false,"statusAndLocationEnabled":false,"callingAndNavigationEnabled":false,"messagingEnabled":false,"emergencyAccessEnabled":false"""
+            val invalidConfigs = listOf(
+                """{"flashlightEnabled":"true",$allCapBase}""",
+                """{"flashlightEnabled":null,$allCapBase}""",
+                """{"flashlightEnabled":true,$allCapBase,"idleGraceSeconds":0}""",
+                """{"flashlightEnabled":true,$allCapBase,"idleGraceSeconds":9999}""",
+                """{"flashlightEnabled":true,$allCapBase,"wakeAliases":["ajira"]}"""
+            )
+            for (badJson in invalidConfigs) {
+                memDb.skillConfig().upsert(SkillConfigEntity(id = 1, configJson = badJson))
+                assertNull("Expected null live auth for invalid config: $badJson", repo.resolveLiveAuthorization(contact.id, isDeviceLocked = false))
+                assertTrue(repo.getSkillConfig().enabledCapabilities().isEmpty())
+            }
+
+            // 5. Complete canonical SkillConfig JSON succeeds
+            repo.saveSkillConfig(SkillConfig(flashlightEnabled = true, messagingEnabled = true, darkThemeEnabled = true))
+            val liveOk = repo.resolveLiveAuthorization(contact.id, isDeviceLocked = false)
+            assertNotNull(liveOk)
+            assertEquals(setOf(ContactCapability.TOGGLE_FLASHLIGHT, ContactCapability.SEND_MESSAGES), liveOk!!.authorization.effectiveCapabilities)
+
+            // 6. MIGRATION_5_6 normalizes legacy v5 partial JSON safely without silently granting missing keys
+            val v5File = File.createTempFile("aegira_v5_h03_", ".db").apply { delete() }
+            extraDbFiles += v5File
+            val v5Helper = MigrationTestHelper(
+                InstrumentationRegistry.getInstrumentation(),
+                v5File,
+                AndroidSQLiteDriver(),
+                AegiraDatabase::class
+            )
+            v5Helper.createDatabase(5).use { conn ->
+                conn.execSQL(
+                    """
+                    INSERT INTO skill_config (id, configJson) VALUES (
+                        1, '{"flashlightEnabled":true,"darkThemeEnabled":true,"wakeAliases":["ajira"]}'
+                    )
+                    """.trimIndent()
+                )
+            }
+            v5Helper.runMigrationsAndValidate(6, AegiraDatabase.ALL_MIGRATIONS.toList()).use { conn ->
+                conn.prepare("SELECT configJson FROM skill_config WHERE id = 1").use { stmt ->
+                    assertTrue(stmt.step())
+                    val migratedJson = stmt.getText(0)
+                    assertFalse(migratedJson.contains("wakeAliases"))
+                    assertTrue(migratedJson.contains("\"flashlightEnabled\":true"))
+                    assertTrue(migratedJson.contains("\"mobileDataEnabled\":false"))
+                    assertTrue(migratedJson.contains("\"messagingEnabled\":false"))
+                    assertTrue(migratedJson.contains("\"darkThemeEnabled\":true"))
+                }
+            }
+        }
     }
-}

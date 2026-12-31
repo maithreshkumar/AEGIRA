@@ -1,6 +1,113 @@
 package org.aegira.core.model
 
 import kotlinx.serialization.Serializable
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Shared thread-safe Emergency STOP and revocation epoch registry.
+ * Lives in `:core-model` so events sample an immutable [stopEpoch] synchronously at ingress/creation
+ * without circular dependencies across Layer 1, Layer 2, Layer 3, and `:app`.
+ *
+ * Security invariants:
+ * - [stopEpoch] is strictly monotonic and never decremented or reset.
+ * - An active Emergency STOP latch ([emergencyStopRequested]) CANNOT be cleared by incoming external
+ *   notifications; only explicit owner reset ([resumeAfterEmergencyStopByOwner] / test harness reset)
+ *   clears the latch, while pre-STOP queued events remain rejected via epoch mismatch.
+ */
+object EmergencyStopRegistry {
+    private val stateLock = Any()
+
+    val emergencyStopRequested = AtomicBoolean(false)
+    val revocationStopRequested = AtomicBoolean(false)
+
+    private var stopEpoch: Long = 0L
+    private var revocationEpoch: Long = 0L
+
+    @Volatile
+    var onStopEpochAdvanced: ((Long) -> Unit)? = null
+
+    @Volatile
+    var onOverlayHideRequested: (() -> Unit)? = null
+
+    @Volatile
+    var onEmergencyStopCallback: (() -> Unit)? = null
+
+    fun currentStopEpoch(): Long = synchronized(stateLock) { stopEpoch }
+
+    fun currentRevocationEpoch(): Long = synchronized(stateLock) { revocationEpoch }
+
+    fun isStopOrRevoked(): Boolean =
+        emergencyStopRequested.get() || revocationStopRequested.get()
+
+    fun requestEmergencyStop(invokeCallback: Boolean = true): Long {
+        val newEpoch = synchronized(stateLock) {
+            emergencyStopRequested.set(true)
+            stopEpoch += 1L
+            stopEpoch
+        }
+        onStopEpochAdvanced?.invoke(newEpoch)
+        onOverlayHideRequested?.invoke()
+        if (invokeCallback) {
+            onEmergencyStopCallback?.invoke()
+        }
+        return newEpoch
+    }
+
+    fun requestRevocationStop(): Long {
+        val newEpoch = synchronized(stateLock) {
+            revocationStopRequested.set(true)
+            revocationEpoch += 1L
+            revocationEpoch
+        }
+        onOverlayHideRequested?.invoke()
+        return newEpoch
+    }
+
+    /**
+     * Atomically verifies that NO emergency stop occurred since [expectedStopEpoch], that NO active
+     * emergency stop latch is latched, and that NO newer revocation occurred since
+     * [expectedRevocationEpoch]; only then clears a prior completed revocation latch.
+     */
+    fun clearPriorRevocationIfEpochMatches(
+        expectedStopEpoch: Long,
+        expectedRevocationEpoch: Long? = null
+    ): Boolean =
+        synchronized(stateLock) {
+            if (expectedStopEpoch < 0L || stopEpoch != expectedStopEpoch) return@synchronized false
+            if (emergencyStopRequested.get()) return@synchronized false
+            if (expectedRevocationEpoch != null && revocationEpoch != expectedRevocationEpoch) {
+                return@synchronized false
+            }
+            revocationStopRequested.set(false)
+            true
+        }
+
+    /**
+     * Explicit owner-initiated resume after an Emergency STOP in the local app UI.
+     * Clears the latches AND advances [stopEpoch] monotonically so events created either
+     * BEFORE or DURING the STOP window remain permanently rejected.
+     */
+    fun resumeAfterEmergencyStopByOwner(): Long {
+        val newEpoch = synchronized(stateLock) {
+            emergencyStopRequested.set(false)
+            revocationStopRequested.set(false)
+            stopEpoch += 1L
+            stopEpoch
+        }
+        onStopEpochAdvanced?.invoke(newEpoch)
+        return newEpoch
+    }
+
+    /**
+     * Test/harness reset only (preserves monotonic [stopEpoch]).
+     */
+    fun clearEmergencyStop() {
+        synchronized(stateLock) {
+            emergencyStopRequested.set(false)
+            revocationStopRequested.set(false)
+        }
+    }
+}
 
 /**
  * Closed vocabulary of actions AEGIRA is ever allowed to plan or execute.
@@ -17,10 +124,17 @@ enum class ActionType {
     OPEN_APP,
     SEARCH_CONTACT,
     CALL_CONTACT,
+    SEND_MESSAGE,
     NAVIGATE_PHONE,
     TAP_ANCHOR,
     VERIFY_STATE,
     ABORT
+}
+
+@Serializable
+enum class MessageRecipientType {
+    SELF_REQUESTER,
+    NAMED_CONTACT
 }
 
 /**
@@ -74,6 +188,7 @@ object PermissionPolicy {
         ActionType.TOGGLE_FLASHLIGHT,
         ActionType.GET_STATUS_SNAPSHOT,
         ActionType.SHARE_LOCATION_TO_REQUESTER,
+        ActionType.SEND_MESSAGE,
         ActionType.VERIFY_STATE,
         ActionType.ABORT
     )
@@ -87,7 +202,7 @@ object PermissionPolicy {
         ContactCapability.NAVIGATE_APPLICATIONS -> setOf(ActionType.NAVIGATE_PHONE)
         ContactCapability.SEARCH_CONTACTS -> setOf(ActionType.SEARCH_CONTACT)
         ContactCapability.INITIATE_CALLS -> setOf(ActionType.CALL_CONTACT)
-        ContactCapability.SEND_MESSAGES -> emptySet()
+        ContactCapability.SEND_MESSAGES -> setOf(ActionType.SEND_MESSAGE)
         ContactCapability.EMERGENCY_ACCESS -> emptySet()
     }
 
@@ -100,6 +215,7 @@ object PermissionPolicy {
         ActionType.NAVIGATE_PHONE -> ContactCapability.NAVIGATE_APPLICATIONS
         ActionType.SEARCH_CONTACT -> ContactCapability.SEARCH_CONTACTS
         ActionType.CALL_CONTACT -> ContactCapability.INITIATE_CALLS
+        ActionType.SEND_MESSAGE -> ContactCapability.SEND_MESSAGES
         ActionType.OPEN_QUICK_SETTINGS,
         ActionType.TAP_ANCHOR,
         ActionType.VERIFY_STATE,
@@ -217,6 +333,26 @@ object PermissionPolicy {
                 } else null
             }
 
+            ActionType.SEND_MESSAGE -> {
+                val rType = step.recipientType
+                if (rType == null) {
+                    AegiraErrors.safetyBlocked("SEND_MESSAGE requires an explicit recipientType.")
+                } else if (step.messageBody.isNullOrBlank()) {
+                    AegiraErrors.safetyBlocked("SEND_MESSAGE requires a non-empty messageBody.")
+                } else if (step.messageBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+                    AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
+                } else if (rType == MessageRecipientType.SELF_REQUESTER &&
+                    step.targetQuery != null &&
+                    !step.targetQuery.equals("SELF", ignoreCase = true)
+                ) {
+                    AegiraErrors.safetyBlocked("SELF_REQUESTER message cannot specify another recipient target.")
+                } else if (rType == MessageRecipientType.NAMED_CONTACT &&
+                    (step.targetQuery.isNullOrBlank() || step.targetQuery.trim().equals("SELF", ignoreCase = true))
+                ) {
+                    AegiraErrors.safetyBlocked("NAMED_CONTACT message requires a named trusted contact.")
+                } else null
+            }
+
             ActionType.VERIFY_STATE -> validateVerifyStateStep(step, precedingPrimaryAction, allowedActions, isDeviceLocked)
             else -> null
         }
@@ -293,7 +429,9 @@ data class ActionStep(
     val anchorRole: AnchorRole? = null,
     val expectedPackage: String? = null,
     val targetQuery: String? = null,
-    val verificationHint: String? = null
+    val verificationHint: String? = null,
+    val recipientType: MessageRecipientType? = null,
+    val messageBody: String? = null
 )
 
 @Serializable
