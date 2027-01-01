@@ -795,4 +795,80 @@ class GroundedActionExecutorPolicyTest {
         assertTrue(lockedNoCodeRes is ExecutionResult.Stopped)
         assertEquals(1, senderInvoked)
     }
+
+    @Test
+    fun sendMessageEnforces240CharLimitAtExecutorBoundary() = runBlocking {
+        val contact = TrustedContact(
+            id = "c-len",
+            contactLookupKey = "k-len",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.SEND_MESSAGES),
+            allowSmsFallback = true
+        )
+        vault.saveContact(contact, null)
+        vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+        val snap = vault.loadGateSnapshot()
+        val auth = PermissionPolicy.authorize(contact.capabilities, snap.config.enabledCapabilities(), false)
+        var invoked = 0
+
+        val ok240 = ActionPlan(
+            requestId = "r-240",
+            summary = "Msg 240",
+            steps = listOf(
+                ActionStep(
+                    0,
+                    ActionType.SEND_MESSAGE,
+                    "Msg 240",
+                    targetQuery = "SELF",
+                    recipientType = org.aegira.core.model.MessageRecipientType.SELF_REQUESTER,
+                    messageBody = "a".repeat(240)
+                )
+            ),
+            plannedBy = PlannerSource.DETERMINISTIC_MOCK,
+            confidence = 0.99f
+        )
+        val okRes = executor.executePlan(
+            plan = ok240,
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            contactId = contact.id,
+            contactLabel = contact.displayName,
+            initialAllowedActions = auth.allowedActions,
+            expectedPolicyRevision = snap.policyRevision,
+            outboundMessageSender = { invoked++; null }
+        )
+        assertTrue(okRes is ExecutionResult.Success)
+        assertEquals(1, invoked)
+
+        for (badLen in listOf(241, 280)) {
+            val badPlan = ActionPlan(
+                requestId = "r-$badLen",
+                summary = "Msg $badLen",
+                steps = listOf(
+                    ActionStep(
+                        0,
+                        ActionType.SEND_MESSAGE,
+                        "Msg $badLen",
+                        targetQuery = "SELF",
+                        recipientType = org.aegira.core.model.MessageRecipientType.SELF_REQUESTER,
+                        messageBody = "b".repeat(badLen)
+                    )
+                ),
+                plannedBy = PlannerSource.DETERMINISTIC_MOCK,
+                confidence = 0.99f
+            )
+            val badRes = executor.executePlan(
+                plan = badPlan,
+                sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+                contactId = contact.id,
+                contactLabel = contact.displayName,
+                initialAllowedActions = auth.allowedActions,
+                expectedPolicyRevision = snap.policyRevision,
+                outboundMessageSender = { invoked++; null }
+            )
+            assertTrue("Executor MUST block body len=$badLen", badRes is ExecutionResult.Stopped)
+            assertEquals("outboundMessageSender must not be invoked for len=$badLen", 1, invoked)
+        }
+    }
 }

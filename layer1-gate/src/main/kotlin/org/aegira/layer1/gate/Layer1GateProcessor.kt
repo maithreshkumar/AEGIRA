@@ -104,7 +104,8 @@ class Layer1GateProcessor(
             TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
             return GateDecision.SilentDrop(SilentDropReason.WAKE_PHRASE_MISS)
         }
-        val afterWake = InputSanitizer.sanitize(rawAfterWake)
+        // Reject extreme payloads fail-closed without silent 280-char truncation before codeword/PIN/RedLine/H06 checks
+        val afterWake = InputSanitizer.sanitize(rawAfterWake, maxLength = 4096)
 
         // 6. Match Trusted People Allowlist + strict sender identity + optional secret code word
         val allowDryRunDisplay = event.sourceType == TriggerSourceType.DRY_RUN_TEST
@@ -151,12 +152,32 @@ class Layer1GateProcessor(
             )
         }
 
-        // 9. Hardcoded red-line phrase block (OTP, banking, URLs, uninstall)
+        // 9. Hardcoded red-line phrase block (OTP, banking, URLs, uninstall) on UNTRUNCATED redacted command
         val blockedPhrase = RedLinePolicy.findBlockedPhraseInCommand(redaction.redactedCommand)
         if (blockedPhrase != null) {
             TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
             return GateDecision.Rejected(
                 error = AegiraErrors.safetyBlocked("The message requested a forbidden action (\"$blockedPhrase\")."),
+                contactLabel = match.contact.displayName
+            )
+        }
+
+        // Enforce 280-char ceiling for non-messaging commands without ever truncating >240 messaging bodies to <=240
+        val sanitizedContactNames = contacts
+            .filter { it.first.enabled }
+            .map { InputSanitizer.sanitize(it.first.displayName, maxLength = 120) }
+        val preParseMessaging = org.aegira.core.model.MessagingCommandParser.parse(
+            sanitizedCommand = redaction.redactedCommand,
+            trustedContactNames = sanitizedContactNames
+        )
+        if (preParseMessaging is org.aegira.core.model.MessagingIntentParseResult.NotMessaging &&
+            redaction.redactedCommand.length > InputSanitizer.MAX_COMMAND_LENGTH
+        ) {
+            TriggerEventBus.invalidateReplyHandle(event.replyTokenId)
+            return GateDecision.Rejected(
+                error = AegiraErrors.safetyBlocked(
+                    "Command exceeds maximum allowed length (${InputSanitizer.MAX_COMMAND_LENGTH} characters)."
+                ),
                 contactLabel = match.contact.displayName
             )
         }
@@ -235,11 +256,12 @@ class Layer1GateProcessor(
             requestId = UUID.randomUUID().toString(),
             sourceType = event.sourceType,
             trustedContactId = match.contact.id,
-            requesterName = match.contact.displayName,
+            requesterName = InputSanitizer.sanitize(match.contact.displayName, maxLength = 80),
             sanitizedCommand = redaction.redactedCommand,
             allowedActions = auth.allowedActions,
             isPhoneCurrentlyLocked = isLocked,
             availableAnchorRoles = vaultSnapshot.anchorRoles,
+            trustedContactNames = sanitizedContactNames,
             timestampEpochMs = System.currentTimeMillis()
         )
         return GateDecision.Passed(

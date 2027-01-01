@@ -625,4 +625,106 @@ class AegiraEmulatorSecurityInstrumentationTest {
         assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt.lastError.value?.code)
         assertTrue(sentSms.isEmpty())
     }
+
+    @Test
+    fun h05AmbiguousMultiWordQuotedAndH06LengthLimitsEnforcedOnEmulator() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(ctx, AegiraDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+            .also { cleanupDbs += it }
+        val cipher = KeystoreCipher("aegira_emu_h05_h06_key_v1")
+        val sentSms = CopyOnWriteArrayList<Pair<String, String>>()
+        val sentRemote = CopyOnWriteArrayList<String>()
+        val responder = DeterministicResponder(
+            context = ctx,
+            remoteInputDispatcher = { _, body -> sentRemote += body; true },
+            smsDispatcher = { num, body -> sentSms += num to body; true }
+        )
+        val rt = AegiraRuntime(
+            context = ctx,
+            database = db,
+            keystoreCipher = cipher,
+            responder = responder,
+            torchController = EmuFakeTorch(ctx),
+            isLockedProvider = { false },
+            mobileDataStateProvider = { false },
+            driverProvider = { EmuFakeDriver() },
+            defaultDispatcher = Dispatchers.Default
+        ).also { cleanupRuntimes += it }
+
+        val mom = TrustedContact(
+            id = "mom-emu-5",
+            contactLookupKey = "k-m5",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.SEND_MESSAGES),
+            allowSmsFallback = true
+        )
+        val dad = TrustedContact(id = "dad-emu-5", contactLookupKey = "k-d5", displayName = "Dad", phoneOrEmail = "+919999900001", hasCodeWord = false)
+        val dad2 = TrustedContact(id = "dad2-emu-5", contactLookupKey = "k-d25", displayName = "Dad 2", phoneOrEmail = "+919999900002", hasCodeWord = false)
+        val john = TrustedContact(id = "john-emu-5", contactLookupKey = "k-j5", displayName = "John", phoneOrEmail = "+919999900003", hasCodeWord = false)
+        val johnSmith = TrustedContact(id = "js-emu-5", contactLookupKey = "k-js5", displayName = "John Smith", phoneOrEmail = "+919999900004", hasCodeWord = false)
+        val megan = TrustedContact(id = "meg-emu-5", contactLookupKey = "k-meg5", displayName = "Megan", phoneOrEmail = "+919999900005", hasCodeWord = false)
+        listOf(mom, dad, dad2, john, johnSmith, megan).forEach { rt.vault.saveContact(it, null) }
+        rt.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+
+        fun evt(id: String, msg: String) = RawTriggerEvent(
+            eventId = id,
+            packageName = "com.whatsapp",
+            sourceType = TriggerSourceType.NOTIFICATION_CHAT,
+            senderDisplay = "Mom",
+            senderAddress = "+919876543210",
+            messageText = msg,
+            receivedAtMs = System.currentTimeMillis(),
+            replyTokenId = null
+        )
+
+        // Ambiguous "Dad 2 hi" rejected; quoted "Dad 2": hi accepted; separated "Dad: 2 hi" accepted
+        rt.processEvent(evt("emu-h05-ambig", "Hey AEGIRA message Dad 2 hi"), bypassIdleCheck = true)
+        assertTrue(sentSms.isEmpty())
+
+        rt.processEvent(evt("emu-h05-quoted", """Hey AEGIRA message "Dad 2": hi"""), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900002" to "hi"), sentSms)
+
+        sentSms.clear()
+        rt.processEvent(evt("emu-h05-colon", "Hey AEGIRA message Dad: 2 hi"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900001" to "2 hi"), sentSms)
+
+        // Audit fixes on real ART: Megan ("me" prefix), "send a message to Dad: ... to me", Tag Cf, & >280 no-truncation 250-char body
+        sentSms.clear()
+        rt.processEvent(evt("emu-h01-megan", "Hey AEGIRA message Megan: stay"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900005" to "stay"), sentSms)
+
+        sentSms.clear()
+        rt.processEvent(evt("emu-h02-sendtome", "Hey AEGIRA send a message to Dad: come to me"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900001" to "come to me"), sentSms)
+
+        // Split across fresh runtimes to stay within 5-commands/min ReplayAndRateLimiter window
+        val ok240 = "k".repeat(240)
+        val rt2 = AegiraRuntime(
+            context = ctx,
+            database = db,
+            keystoreCipher = cipher,
+            responder = responder,
+            torchController = EmuFakeTorch(ctx),
+            isLockedProvider = { false },
+            mobileDataStateProvider = { false },
+            driverProvider = { EmuFakeDriver() },
+            defaultDispatcher = Dispatchers.Default
+        ).also { cleanupRuntimes += it }
+
+        sentSms.clear()
+        rt2.processEvent(evt("emu-h06-240", "Hey AEGIRA message Dad: $ok240"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900001" to ok240), sentSms)
+
+        sentSms.clear()
+        val bad241 = "q".repeat(241)
+        val bad250LongPrefix = "r".repeat(250)
+        rt2.processEvent(evt("emu-h06-241", "Hey AEGIRA message Dad: $bad241"), bypassIdleCheck = true)
+        rt2.processEvent(evt("emu-h04-250", """Hey AEGIRA send a message to "John Smith": $bad250LongPrefix"""), bypassIdleCheck = true)
+        rt2.processEvent(evt("emu-h05-cf", "Hey AEGIRA message Dad: hi\uDB40\uDC20"), bypassIdleCheck = true)
+        assertTrue(sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+    }
 }

@@ -686,7 +686,7 @@ class AegiraRuntime(
                 val err = AegiraErrors.modelNotLoaded()
                 _lastError.value = err
                 _activeBanner.value = null
-                dispatchFailureIfPermitted(event, decision, taskState, err)
+                dispatchFailureIfPermitted(event, decision, taskState, err, entryStopEpoch)
                 return
             }
         }
@@ -731,7 +731,7 @@ class AegiraRuntime(
                     error = err
                 )
             )
-            dispatchFailureIfPermitted(event, decision, taskState, err)
+            dispatchFailureIfPermitted(event, decision, taskState, err, entryStopEpoch)
             return
         }
 
@@ -767,17 +767,53 @@ class AegiraRuntime(
             enforceCodeWordSnapshot = true,
             expectedPolicyRevision = decision.policyRevision
         )
-        val preValidationErr = if (livePreAuth == null) {
-            AegiraErrors.safetyBlocked("Authorization was revoked before execution started.")
-        } else {
-            MessagingCommandParser.validatePlanAgainstCommand(
-                sanitizedCommand = decision.envelope.sanitizedCommand,
-                steps = safePlan.steps
-            ) ?: PermissionPolicy.validatePlanSteps(
-                steps = safePlan.steps,
-                allowedActions = livePreAuth.authorization.allowedActions,
-                isDeviceLocked = livePreAuth.authorization.isDeviceLocked
+        val liveTrustedNamesPre = if (livePreAuth != null) {
+            vault.getEnabledContactsWithHashes()
+                .filter { it.first.enabled }
+                .map { org.aegira.core.security.InputSanitizer.sanitize(it.first.displayName, maxLength = 120) }
+        } else null
+        val oversizedMessageStep = safePlan.steps.any { step ->
+            step.type == ActionType.SEND_MESSAGE &&
+                (step.messageBody?.trim()?.length ?: 0) > MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH
+        }
+        val unsafePlanContent = org.aegira.core.security.InputSanitizer.containsProhibitedRawChars(safePlan.summary) ||
+            org.aegira.core.security.RedLinePolicy.findBlockedPhraseInCommand(safePlan.summary) != null ||
+            safePlan.steps.any { step ->
+                val q = step.targetQuery
+                val b = step.messageBody
+                org.aegira.core.security.InputSanitizer.containsProhibitedRawChars(step.label) ||
+                    org.aegira.core.security.RedLinePolicy.findBlockedPhraseInCommand(step.label) != null ||
+                    (q != null && (
+                        org.aegira.core.security.InputSanitizer.containsProhibitedRawChars(q) ||
+                            org.aegira.core.security.RedLinePolicy.findBlockedPhraseInCommand(q) != null
+                        )) ||
+                    (b != null && (
+                        org.aegira.core.security.InputSanitizer.containsProhibitedRawChars(b) ||
+                            org.aegira.core.security.RedLinePolicy.findBlockedPhraseInCommand(b) != null
+                        ))
+            }
+        val preValidationErr = when {
+            livePreAuth == null -> AegiraErrors.safetyBlocked("Authorization was revoked before execution started.")
+            oversizedMessageStep -> AegiraErrors.safetyBlocked(
+                "Message body exceeds maximum allowed length (${MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH} characters)."
             )
+            unsafePlanContent -> AegiraErrors.safetyBlocked("Planned output contained unsafe or blocked text.")
+            else -> {
+                val snapshotNames = decision.envelope.trustedContactNames ?: liveTrustedNamesPre
+                MessagingCommandParser.validatePlanAgainstCommand(
+                    sanitizedCommand = decision.envelope.sanitizedCommand,
+                    steps = safePlan.steps,
+                    trustedContactNames = snapshotNames
+                ) ?: MessagingCommandParser.validatePlanAgainstCommand(
+                    sanitizedCommand = decision.envelope.sanitizedCommand,
+                    steps = safePlan.steps,
+                    trustedContactNames = liveTrustedNamesPre
+                ) ?: PermissionPolicy.validatePlanSteps(
+                    steps = safePlan.steps,
+                    allowedActions = livePreAuth.authorization.allowedActions,
+                    isDeviceLocked = livePreAuth.authorization.isDeviceLocked
+                )
+            }
         }
         if (preValidationErr != null || livePreAuth == null) {
             planner.wipeAndUnload()
@@ -902,7 +938,7 @@ class AegiraRuntime(
 
             is ExecutionResult.Stopped -> {
                 _lastError.value = result.error
-                dispatchFailureIfPermitted(event, decision, taskState, result.error)
+                dispatchFailureIfPermitted(event, decision, taskState, result.error, entryStopEpoch)
             }
         }
     }
@@ -943,8 +979,33 @@ class AegiraRuntime(
 
         val body = step.messageBody?.trim()?.takeIf { it.isNotEmpty() }
             ?: return AegiraErrors.hallucinationAbort("Message body was missing.")
+        if (body.length > MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH) {
+            return AegiraErrors.safetyBlocked(
+                "Message body exceeds maximum allowed length (${MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH} characters)."
+            )
+        }
+        if (org.aegira.core.security.InputSanitizer.containsProhibitedRawChars(body) ||
+            org.aegira.core.security.RedLinePolicy.findBlockedPhraseInCommand(body) != null
+        ) {
+            return AegiraErrors.safetyBlocked("Message body contains unsafe or blocked content.")
+        }
+        if (body.contains("[PIN_REDACTED]", ignoreCase = true)) {
+            return AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
+        }
         val recipientType = step.recipientType
             ?: return AegiraErrors.safetyBlocked("Recipient type was missing.")
+
+        val liveEnabledContacts = vault.getEnabledContactsWithHashes()
+            .filter { it.first.enabled }
+            .map { it.first }
+        val liveTrustedNamesDispatch = liveEnabledContacts.map {
+            org.aegira.core.security.InputSanitizer.sanitize(it.displayName, maxLength = 120)
+        }
+        MessagingCommandParser.validatePlanAgainstCommand(
+            sanitizedCommand = decision.envelope.sanitizedCommand,
+            steps = listOf(step.copy(messageBody = body)),
+            trustedContactNames = liveTrustedNamesDispatch
+        )?.let { return it }
 
         return when (recipientType) {
             MessageRecipientType.SELF_REQUESTER -> {
@@ -987,12 +1048,12 @@ class AegiraRuntime(
                 if (rawQuery.isEmpty() || rawQuery.equals("SELF", ignoreCase = true)) {
                     return AegiraErrors.hallucinationAbort("Named recipient was missing.")
                 }
-                val enabledContacts = vault.getEnabledContactsWithHashes().map { it.first }
-                val matches = enabledContacts.filter { c ->
-                    c.displayName.trim().equals(rawQuery, ignoreCase = true)
+                val matches = liveEnabledContacts.filter { c ->
+                    MessagingCommandParser.normalizeForNameMatch(c.displayName) ==
+                        MessagingCommandParser.normalizeForNameMatch(rawQuery)
                 }
                 if (matches.isEmpty()) {
-                    return AegiraErrors.contactNotFound(rawQuery)
+                    return AegiraErrors.safetyBlocked("Recipient \"$rawQuery\" is not an enabled trusted contact.")
                 }
                 if (matches.size > 1) {
                     return AegiraErrors.safetyBlocked("Multiple trusted contacts named \"$rawQuery\"; refusing ambiguous recipient.")
@@ -1008,6 +1069,7 @@ class AegiraRuntime(
                     phoneNumber = recipient.phoneOrEmail,
                     messageText = body,
                     senderIdentityVerified = decision.senderIdentityVerified,
+                    sourceType = event.sourceType,
                     liveAuthCheck = {
                         if (isAborted()) null else vault.resolveLiveAuthorization(
                             contactId = decision.contact.id,
@@ -1032,16 +1094,30 @@ class AegiraRuntime(
         event: RawTriggerEvent,
         decision: GateDecision.Passed,
         taskState: ActiveTaskState,
-        error: AegiraError
+        error: AegiraError,
+        entryStopEpoch: Long
     ) {
+        val rejectedMessagingIntent = org.aegira.core.model.MessagingCommandParser.parse(
+            sanitizedCommand = decision.envelope.sanitizedCommand,
+            trustedContactNames = decision.envelope.trustedContactNames
+        ) is org.aegira.core.model.MessagingIntentParseResult.Invalid
+        val suppressedFailureCode = error.code in setOf(
+            AegiraErrorCode.USER_EMERGENCY_STOP,
+            AegiraErrorCode.SAFETY_POLICY_BLOCKED,
+            AegiraErrorCode.HALLUCINATION_ABORT,
+            AegiraErrorCode.MODEL_PARSE_FAILED,
+            AegiraErrorCode.MODEL_NOT_LOADED,
+            AegiraErrorCode.MODEL_INTEGRITY_FAILED
+        )
         val revokedOrCancelled =
             taskState.revokedByPolicy ||
                 taskState.emergencyStopped ||
                 taskState.superseded ||
                 AegiraAccessibilityBridge.isStopOrRevoked() ||
+                AegiraAccessibilityBridge.currentStopEpoch() != entryStopEpoch ||
                 vault.policyRevision.value != decision.policyRevision ||
-                error.code == AegiraErrorCode.USER_EMERGENCY_STOP ||
-                error.code == AegiraErrorCode.SAFETY_POLICY_BLOCKED
+                suppressedFailureCode ||
+                rejectedMessagingIntent
 
         if (revokedOrCancelled || event.sourceType == TriggerSourceType.DRY_RUN_TEST) {
             TriggerEventBus.invalidateReplyHandle(decision.replyTokenId)
@@ -1061,6 +1137,7 @@ class AegiraRuntime(
                     taskState.emergencyStopped ||
                     taskState.superseded ||
                     AegiraAccessibilityBridge.isStopOrRevoked() ||
+                    AegiraAccessibilityBridge.currentStopEpoch() != entryStopEpoch ||
                     vault.policyRevision.value != decision.policyRevision
                 ) {
                     null

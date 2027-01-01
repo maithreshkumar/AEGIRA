@@ -1355,4 +1355,223 @@ class AegiraRuntimePolicyAndRevocationTest {
         assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rt4.lastError.value?.code)
         assertTrue(sentSms.isEmpty())
     }
+
+    @Test
+    fun h05OverlappingMultiWordQuotedAndH06LengthLimitsEnforcedEndToEndWithZeroDispatch() = runBlocking {
+        val mom = TrustedContact(
+            id = "mom-h05",
+            contactLookupKey = "k-mom-h05",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.SEND_MESSAGES),
+            allowSmsFallback = true
+        )
+        val contacts = listOf(
+            mom,
+            TrustedContact(id = "c-dad", contactLookupKey = "k-dad", displayName = "Dad", phoneOrEmail = "+919999900001", hasCodeWord = false),
+            TrustedContact(id = "c-dad2", contactLookupKey = "k-dad2", displayName = "Dad 2", phoneOrEmail = "+919999900002", hasCodeWord = false),
+            TrustedContact(id = "c-john", contactLookupKey = "k-john", displayName = "John", phoneOrEmail = "+919999900003", hasCodeWord = false),
+            TrustedContact(id = "c-johnsmith", contactLookupKey = "k-js", displayName = "John Smith", phoneOrEmail = "+919999900004", hasCodeWord = false),
+            TrustedContact(id = "c-aunt", contactLookupKey = "k-aunt", displayName = "Aunt", phoneOrEmail = "+919999900005", hasCodeWord = false),
+            TrustedContact(id = "c-auntmary", contactLookupKey = "k-am", displayName = "Aunt Mary", phoneOrEmail = "+919999900006", hasCodeWord = false)
+        )
+
+        suspend fun seededRuntime(planner: LocalPlannerEngine? = null): AegiraRuntime {
+            val rt = buildRuntime(customPlanner = planner)
+            contacts.forEach { rt.vault.saveContact(it, null) }
+            rt.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+            return rt
+        }
+
+        // Batch 1 (deterministic mock planner): unambiguous vs ambiguous H05 cases
+        val rtDet1 = seededRuntime()
+        rtDet1.processEvent(emitChat("h05-dad-hi", "Hey AEGIRA message Dad hi"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900001" to "hi"), sentSms)
+
+        sentSms.clear(); sentRemote.clear()
+        rtDet1.processEvent(emitChat("h05-dad2-ambig", "Hey AEGIRA message Dad 2 hi"), bypassIdleCheck = true)
+        assertTrue("Ambiguous 'message Dad 2 hi' must send 0 SMS", sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+
+        sentSms.clear(); sentRemote.clear()
+        rtDet1.processEvent(emitChat("h05-dad-colon", "Hey AEGIRA message Dad: 2 hi"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900001" to "2 hi"), sentSms)
+
+        sentSms.clear(); sentRemote.clear()
+        rtDet1.processEvent(emitChat("h05-dad2-quoted", """Hey AEGIRA message "Dad 2": hi"""), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900002" to "hi"), sentSms)
+
+        // Batch 2 (fresh rate limiter window): John Smith / Unknown / Similar
+        val rtDet2 = seededRuntime()
+        sentSms.clear(); sentRemote.clear()
+        rtDet2.processEvent(emitChat("h05-js-ambig", "Hey AEGIRA message John Smith hi"), bypassIdleCheck = true)
+        assertTrue("Ambiguous 'message John Smith hi' must send 0 SMS", sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+
+        rtDet2.processEvent(emitChat("h05-js-quoted", """Hey AEGIRA message "John Smith": hi"""), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900004" to "hi"), sentSms)
+
+        sentSms.clear(); sentRemote.clear()
+        rtDet2.processEvent(emitChat("h05-unknown", "Hey AEGIRA message Charlie hi"), bypassIdleCheck = true)
+        rtDet2.processEvent(emitChat("h05-similar", "Hey AEGIRA message Daddy hi"), bypassIdleCheck = true)
+        assertTrue(sentSms.isEmpty())
+        assertTrue(sentRemote.isEmpty())
+
+        // Batch 3: H06 bounds (1, 239, 240 pass; 241, 280 rejected with zero dispatch) across Mock + LiteRT JSON + Custom bypass
+        val rtLenOk = seededRuntime()
+        sentSms.clear(); sentRemote.clear()
+        for (len in listOf(1, 239, 240)) {
+            val body = "m".repeat(len)
+            rtLenOk.processEvent(emitChat("h06-ok-$len", "Hey AEGIRA message me $body"), bypassIdleCheck = true)
+        }
+        assertEquals(listOf("m", "m".repeat(239), "m".repeat(240)), sentRemote)
+        assertTrue(sentSms.isEmpty())
+
+        val rtLenBad = seededRuntime()
+        sentSms.clear(); sentRemote.clear()
+        for (len in listOf(241, 280)) {
+            val body = "x".repeat(len)
+            rtLenBad.processEvent(emitChat("h06-bad-det-$len", "Hey AEGIRA message Dad: $body"), bypassIdleCheck = true)
+            rtLenBad.processEvent(emitChat("h06-bad-self-$len", "Hey AEGIRA message me $body"), bypassIdleCheck = true)
+        }
+        assertTrue("Oversized deterministic bodies must dispatch 0 SMS", sentSms.isEmpty())
+        assertTrue("Oversized deterministic bodies must dispatch 0 RemoteInput", sentRemote.isEmpty())
+
+        // Malicious custom LocalPlannerEngine bypassing PlanJsonParser with oversized body OR swapped ambiguous target
+        var forcedBody = "z".repeat(241)
+        var forcedTarget = "SELF"
+        var forcedType = org.aegira.core.model.MessageRecipientType.SELF_REQUESTER
+        val maliciousBypassPlanner = object : LocalPlannerEngine {
+            override val source = PlannerSource.GEMMA_4_E2B_LITERTLM
+            override suspend fun plan(envelope: CommandEnvelope) = Result.success(
+                ActionPlan(
+                    requestId = envelope.requestId,
+                    summary = "Bypass",
+                    steps = listOf(
+                        ActionStep(
+                            index = 0,
+                            type = ActionType.SEND_MESSAGE,
+                            label = "Bypass",
+                            targetQuery = forcedTarget,
+                            recipientType = forcedType,
+                            messageBody = forcedBody
+                        )
+                    ),
+                    plannedBy = source,
+                    confidence = 0.99f
+                )
+            )
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() = Unit
+        }
+        val rtBypass = seededRuntime(planner = maliciousBypassPlanner)
+        sentSms.clear(); sentRemote.clear()
+
+        // Valid 2-char command, malicious engine emits 241 chars -> blocked at runtime boundary!
+        rtBypass.processEvent(emitChat("h06-bypass-241", "Hey AEGIRA message me hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rtBypass.lastError.value?.code)
+        assertTrue(sentRemote.isEmpty())
+
+        // Malicious engine emits 280 chars
+        forcedBody = "z".repeat(280)
+        rtBypass.processEvent(emitChat("h06-bypass-280", "Hey AEGIRA message me hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rtBypass.lastError.value?.code)
+        assertTrue(sentRemote.isEmpty())
+
+        // Malicious engine tries to pick "Dad" for ambiguous "message Dad 2 hi" -> blocked!
+        forcedBody = "hi"
+        forcedTarget = "Dad"
+        forcedType = org.aegira.core.model.MessageRecipientType.NAMED_CONTACT
+        rtBypass.processEvent(emitChat("h05-bypass-ambig", "Hey AEGIRA message Dad 2 hi"), bypassIdleCheck = true)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, rtBypass.lastError.value?.code)
+        assertTrue(sentSms.isEmpty())
+    }
+
+    @Test
+    fun auditRemediationsBlockLeaksTruncationPrefixHijackAndSupplementaryCfEndToEnd() = runBlocking {
+        val mom = TrustedContact(
+            id = "mom-aud",
+            contactLookupKey = "k-m-aud",
+            displayName = "Mom",
+            phoneOrEmail = "+919876543210",
+            hasCodeWord = false,
+            capabilities = setOf(ContactCapability.SEND_MESSAGES),
+            allowSmsFallback = true
+        )
+        val megan = TrustedContact(id = "meg-aud", contactLookupKey = "k-meg", displayName = "Megan", phoneOrEmail = "+919999900011", hasCodeWord = false)
+        val dad = TrustedContact(id = "dad-aud", contactLookupKey = "k-d-aud", displayName = "Dad", phoneOrEmail = "+919999900001", hasCodeWord = false)
+        val johnSmith = TrustedContact(id = "js-aud", contactLookupKey = "k-js-aud", displayName = "John Smith", phoneOrEmail = "+919999900004", hasCodeWord = false)
+
+        // H-01 & H-02: "Megan" prefix hijack + "send a message to Dad: ... to me" never misroute to SELF
+        val rtRouting = buildRuntime()
+        listOf(mom, megan, dad, johnSmith).forEach { rtRouting.vault.saveContact(it, null) }
+        rtRouting.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+
+        sentSms.clear(); sentRemote.clear()
+        rtRouting.processEvent(emitChat("aud-h01", "Hey AEGIRA message Megan: don't come today"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900011" to "don't come today"), sentSms)
+        assertTrue(sentRemote.isEmpty())
+
+        sentSms.clear(); sentRemote.clear()
+        rtRouting.processEvent(emitChat("aud-h02", "Hey AEGIRA send a message to Dad: please come to me"), bypassIdleCheck = true)
+        assertEquals(listOf("+919999900001" to "please come to me"), sentSms)
+        assertTrue(sentRemote.isEmpty())
+
+        // H-03: Zero failure reply leaks via RemoteInput OR SMS on H05/H06/quote/missing-body/MODEL_PARSE_FAILED
+        val rtLeaks = buildRuntime()
+        listOf(mom, dad).forEach { rtLeaks.vault.saveContact(it, null) }
+        rtLeaks.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+        sentSms.clear(); sentRemote.clear()
+        val leakingInputs = listOf(
+            "Hey AEGIRA message Dad or Mom hi",
+            "Hey AEGIRA message someone hi",
+            """Hey AEGIRA message Dad "hi"""",
+            "Hey AEGIRA message Dad"
+        )
+        leakingInputs.forEachIndexed { i, text ->
+            rtLeaks.processEvent(emitChat("aud-h03-$i", text), bypassIdleCheck = true)
+        }
+        assertTrue("No SMS may be dispatched on rejected H05 commands", sentSms.isEmpty())
+        assertTrue("No RemoteInput failure leak may be sent on rejected H05 commands: $sentRemote", sentRemote.isEmpty())
+
+        val brokenJsonPlanner = object : LocalPlannerEngine {
+            override val source = PlannerSource.GEMMA_4_E2B_LITERTLM
+            override suspend fun plan(envelope: CommandEnvelope) =
+                org.aegira.layer2.brain.PlanJsonParser.parseAndValidate("{broken-json", envelope, source)
+            override suspend fun decideNextNavStep(goal: String, packageName: String, compactScreen: String, stepIndex: Int) =
+                Result.success(NavStepDecision(org.aegira.core.model.NavOp.DONE))
+            override suspend fun suggestAnchorBox(screenshotFile: File, targetRole: org.aegira.core.model.AnchorRole) =
+                Result.success(NormalizedBox(0.5f, 0.5f, 0.2f, 0.1f, 0.9f, "tile"))
+            override fun wipeAndUnload() = Unit
+        }
+        val rtModelFail = buildRuntime(customPlanner = brokenJsonPlanner)
+        listOf(mom, dad).forEach { rtModelFail.vault.saveContact(it, null) }
+        rtModelFail.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+        sentSms.clear(); sentRemote.clear()
+        rtModelFail.processEvent(emitChat("aud-h03-json", "Hey AEGIRA message Dad: hello"), bypassIdleCheck = true)
+        assertTrue(sentSms.isEmpty())
+        assertTrue("MODEL_PARSE_FAILED must not leak RemoteInput failure reply", sentRemote.isEmpty())
+
+        // H-04 & H-05: >280 command with 250-char body rejects fail-closed (never shrinks to <=240); Tag Cf char drops cleanly
+        val rtLongAndCf = buildRuntime()
+        listOf(mom.copy(hasCodeWord = true), dad, johnSmith).forEach {
+            rtLongAndCf.vault.saveContact(it, if (it.hasCodeWord) "lotus" else null)
+        }
+        rtLongAndCf.vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+        sentSms.clear(); sentRemote.clear()
+        rtLongAndCf.processEvent(
+            emitChat("aud-h04-250", """Hey AEGIRA lotus send a message to "John Smith": ${"x".repeat(250)}"""),
+            bypassIdleCheck = true
+        )
+        rtLongAndCf.processEvent(
+            emitChat("aud-h05-cf", "Hey AEGIRA lotus message Dad: hi\uDB40\uDC20"),
+            bypassIdleCheck = true
+        )
+        assertTrue("Untruncated 250-char body & Tag Cf command must dispatch 0 SMS", sentSms.isEmpty())
+        assertTrue("Untruncated 250-char body & Tag Cf command must dispatch 0 RemoteInput", sentRemote.isEmpty())
+    }
 }

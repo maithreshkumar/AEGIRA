@@ -545,4 +545,114 @@ class Layer1GateProcessorPolicyTest {
             assertFalse("ReplyHandle must be invalidated for H02 payload $idx", TriggerEventBus.hasReplyHandle(token))
         }
     }
+
+    @Test
+    fun commandEnvelopeCarriesEnabledTrustedContactNamesSnapshotOnly() = runBlocking {
+        vault.saveContact(
+            TrustedContact(
+                id = "c-mom",
+                contactLookupKey = "k-mom",
+                displayName = "Mother",
+                phoneOrEmail = "+919876543210",
+                hasCodeWord = false,
+                capabilities = setOf(ContactCapability.SEND_MESSAGES),
+                enabled = true
+            ),
+            plainCodeWord = null
+        )
+        vault.saveContact(
+            TrustedContact(
+                id = "c-dad",
+                contactLookupKey = "k-dad",
+                displayName = "Dad",
+                phoneOrEmail = "+919999900001",
+                hasCodeWord = false,
+                capabilities = emptySet(),
+                enabled = true
+            ),
+            plainCodeWord = null
+        )
+        vault.saveContact(
+            TrustedContact(
+                id = "c-dad2",
+                contactLookupKey = "k-dad2",
+                displayName = "Dad 2",
+                phoneOrEmail = "+919999900002",
+                hasCodeWord = false,
+                capabilities = emptySet(),
+                enabled = false
+            ),
+            plainCodeWord = null
+        )
+        vault.saveSkillConfig(SkillConfig(messagingEnabled = true))
+
+        val res = processor.evaluate(
+            smsEvent("Hey AEGIRA message Dad: hi", id = "h05-snap-1"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertTrue(res is GateDecision.Passed)
+        val names = (res as GateDecision.Passed).envelope.trustedContactNames
+        assertEquals(listOf("Mother", "Dad"), names)
+    }
+
+    @Test
+    fun longPayloadsDoNotSilentlyTruncateToPassH06OrSkipPost280RedLineAndRawCfChecks() = runBlocking {
+        vault.saveContact(
+            TrustedContact(
+                id = "c-mom",
+                contactLookupKey = "k-mom",
+                displayName = "Mother",
+                phoneOrEmail = "+919876543210",
+                hasCodeWord = true,
+                capabilities = setOf(ContactCapability.SEND_MESSAGES, ContactCapability.TOGGLE_FLASHLIGHT),
+                enabled = true
+            ),
+            plainCodeWord = "lotus"
+        )
+        vault.saveContact(
+            TrustedContact(
+                id = "c-js",
+                contactLookupKey = "k-js",
+                displayName = "John Smith",
+                phoneOrEmail = "+919999900004",
+                hasCodeWord = false,
+                capabilities = emptySet(),
+                enabled = true
+            ),
+            plainCodeWord = null
+        )
+        vault.saveSkillConfig(SkillConfig(messagingEnabled = true, flashlightEnabled = true))
+
+        // H-04a: >280 raw chars after codeword & long prefix MUST NOT silently shrink 250-char body to <=240
+        val body250 = "k".repeat(250)
+        val longMsgRes = processor.evaluate(
+            smsEvent("""Hey AEGIRA lotus send a message to "John Smith": $body250""", id = "h04-no-trunc"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertTrue(longMsgRes is GateDecision.Passed)
+        val passedCmd = (longMsgRes as GateDecision.Passed).envelope.sanitizedCommand
+        assertTrue("Untruncated >240 body must reach Layer 2 intact, got: $passedCmd", passedCmd.endsWith(body250))
+
+        // H-04b: RedLine phrase beyond char 280 cannot be truncated off
+        val post280Otp = "Hey AEGIRA lotus message me ${"a".repeat(275)} read otp"
+        val redLineRes = processor.evaluate(smsEvent(post280Otp, id = "h04-redline"), bypassIdleCheck = true, isLockedOverride = false)
+        assertTrue(redLineRes is GateDecision.Rejected)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, (redLineRes as GateDecision.Rejected).error.code)
+
+        // H-04c: Non-messaging >280 chars rejects fail-closed rather than silently truncating
+        val longFlash = "Hey AEGIRA lotus turn on flashlight ${"a".repeat(270)}"
+        val longFlashRes = processor.evaluate(smsEvent(longFlash, id = "h04-nonmsg"), bypassIdleCheck = true, isLockedOverride = false)
+        assertTrue(longFlashRes is GateDecision.Rejected)
+        assertEquals(AegiraErrorCode.SAFETY_POLICY_BLOCKED, (longFlashRes as GateDecision.Rejected).error.code)
+
+        // H-05: Supplementary Tag Cf char U+E0020 dropped fail-closed
+        val tagRes = processor.evaluate(
+            smsEvent("Hey AEGIRA lotus message Dad: hi\uDB40\uDC20", id = "h05-cf"),
+            bypassIdleCheck = true,
+            isLockedOverride = false
+        )
+        assertTrue(tagRes is GateDecision.SilentDrop)
+    }
 }

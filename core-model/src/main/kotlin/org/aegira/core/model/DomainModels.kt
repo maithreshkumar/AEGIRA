@@ -34,6 +34,7 @@ data class CommandEnvelope(
     val allowedActions: Set<ActionType>,
     val isPhoneCurrentlyLocked: Boolean,
     val availableAnchorRoles: Set<AnchorRole> = emptySet(),
+    val trustedContactNames: List<String>? = null,
     val timestampEpochMs: Long
 )
 

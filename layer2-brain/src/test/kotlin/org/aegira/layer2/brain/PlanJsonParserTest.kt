@@ -499,4 +499,89 @@ class PlanJsonParserTest {
         assertTrue(PlanJsonParser.parseAndValidate("""{"summary":"broken"""", dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
         assertTrue(PlanJsonParser.parseAndValidate("not json at all", dadEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
     }
+
+    @Test
+    fun h05AmbiguityAndH06LengthLimitsEnforcedAcrossMockAndLitertJsonPlanners() = kotlinx.coroutines.runBlocking {
+        val contacts = listOf("Dad", "Dad 2", "John", "John Smith", "Aunt", "Aunt Mary")
+        val env = sampleEnvelope().copy(
+            trustedContactNames = contacts,
+            allowedActions = setOf(ActionType.SEND_MESSAGE, ActionType.ABORT),
+            isPhoneCurrentlyLocked = false
+        )
+        val mock = DeterministicMockPlanner()
+
+        fun json(target: String, body: String, rt: String = "NAMED_CONTACT") =
+            """{"summary":"Msg","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","recipientType":"$rt","targetQuery":"$target","messageBody":"$body","label":"Msg"}]}"""
+
+        // H05 overlapping & quoted multi-word names on BOTH DeterministicMockPlanner and PlanJsonParser
+        assertTrue(mock.plan(env.copy(sanitizedCommand = "message Dad hi")).isSuccess)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad", "hi"), env.copy(sanitizedCommand = "message Dad hi"), PlannerSource.GEMMA_4_E2B_LITERTLM).isSuccess)
+
+        assertTrue(mock.plan(env.copy(sanitizedCommand = "message Dad 2 hi")).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad", "2 hi"), env.copy(sanitizedCommand = "message Dad 2 hi"), PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad 2", "hi"), env.copy(sanitizedCommand = "message Dad 2 hi"), PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val dadColonEnv = env.copy(sanitizedCommand = "message Dad: 2 hi")
+        assertEquals("2 hi", mock.plan(dadColonEnv).getOrThrow().steps.single().messageBody)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad", "2 hi"), dadColonEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isSuccess)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad 2", "hi"), dadColonEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val dad2QuotedEnv = env.copy(sanitizedCommand = """message "Dad 2": hi""")
+        assertEquals("Dad 2", mock.plan(dad2QuotedEnv).getOrThrow().steps.single().targetQuery)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad 2", "hi"), dad2QuotedEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isSuccess)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad", "hi"), dad2QuotedEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        assertTrue(mock.plan(env.copy(sanitizedCommand = "message John Smith hi")).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(json("John Smith", "hi"), env.copy(sanitizedCommand = "message John Smith hi"), PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val johnQuotedEnv = env.copy(sanitizedCommand = """message "John Smith": hi""")
+        assertEquals("John Smith", mock.plan(johnQuotedEnv).getOrThrow().steps.single().targetQuery)
+        assertTrue(PlanJsonParser.parseAndValidate(json("John Smith", "hi"), johnQuotedEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isSuccess)
+
+        // Duplicate contact names fail closed on both paths
+        val dupEnv = env.copy(trustedContactNames = listOf("Dad", "Dad"), sanitizedCommand = "message Dad: hi")
+        assertTrue(mock.plan(dupEnv).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad", "hi"), dupEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        // Unknown / similar fail closed on both paths
+        assertTrue(mock.plan(env.copy(sanitizedCommand = "message Charlie hi")).isFailure)
+        assertTrue(PlanJsonParser.parseAndValidate(json("Charlie", "hi"), env.copy(sanitizedCommand = "message Charlie hi"), PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+        assertTrue(mock.plan(env.copy(sanitizedCommand = "message Daddy hi")).isFailure)
+
+        // H06 1/239/240 accept vs 241/280 reject across BOTH planners
+        for (len in listOf(1, 239, 240)) {
+            val body = "x".repeat(len)
+            val cmdEnv = env.copy(sanitizedCommand = "message Dad: $body")
+            val mRes = mock.plan(cmdEnv)
+            assertTrue("Mock planner should accept len=$len", mRes.isSuccess)
+            assertEquals(len, mRes.getOrThrow().steps.single().messageBody?.length)
+            assertTrue("PlanJsonParser should accept len=$len", PlanJsonParser.parseAndValidate(json("Dad", body), cmdEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isSuccess)
+        }
+        for (len in listOf(241, 280)) {
+            val body = "y".repeat(len)
+            val cmdEnv = env.copy(sanitizedCommand = "message Dad: $body")
+            assertTrue("Mock planner MUST reject len=$len", mock.plan(cmdEnv).isFailure)
+            assertTrue("PlanJsonParser MUST reject len=$len", PlanJsonParser.parseAndValidate(json("Dad", body), cmdEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+            // Even when command body is valid ("hi"), AI injecting a 241/280-char body MUST reject (no truncation!)
+            assertTrue(
+                "PlanJsonParser MUST reject oversized AI body len=$len",
+                PlanJsonParser.parseAndValidate(json("Dad", body), env.copy(sanitizedCommand = "message Dad: hi"), PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure
+            )
+        }
+
+        // L-02 / L-03: "send Dad hi" & "reply Dad hi" fail closed rather than falling back to status snapshot;
+        // RedLine text in summary/verificationHint rejected; literal "null" body honored only when requested.
+        val statusEnv = env.copy(
+            allowedActions = setOf(ActionType.SEND_MESSAGE, ActionType.GET_STATUS_SNAPSHOT, ActionType.ABORT),
+            sanitizedCommand = "send Dad hi"
+        )
+        assertTrue(mock.plan(statusEnv).isFailure)
+        assertTrue(mock.plan(statusEnv.copy(sanitizedCommand = "reply Dad hi")).isFailure)
+
+        val badSummaryJson = """{"summary":"check http://evil.com","confidence":0.95,"steps":[{"index":0,"type":"SEND_MESSAGE","recipientType":"NAMED_CONTACT","targetQuery":"Dad","messageBody":"hi","label":"Msg"}]}"""
+        assertTrue(PlanJsonParser.parseAndValidate(badSummaryJson, env.copy(sanitizedCommand = "message Dad: hi"), PlannerSource.GEMMA_4_E2B_LITERTLM).isFailure)
+
+        val literalNullEnv = env.copy(sanitizedCommand = "message Dad: null")
+        assertTrue(PlanJsonParser.parseAndValidate(json("Dad", "null"), literalNullEnv, PlannerSource.GEMMA_4_E2B_LITERTLM).isSuccess)
+    }
 }

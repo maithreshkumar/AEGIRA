@@ -84,11 +84,22 @@ object InputSanitizer {
     )
     private val whitespaceRegex = Regex("\\s+")
 
+    private fun isProhibitedCodePoint(cp: Int): Boolean {
+        val type = Character.getType(cp)
+        if (type == Character.FORMAT.toInt()) return true
+        if (type == Character.CONTROL.toInt() && cp != '\t'.code && cp != '\n'.code && cp != '\r'.code) return true
+        if (type == Character.SPACE_SEPARATOR.toInt() && cp != ' '.code && cp != '\u00A0'.code) return true
+        if (type == Character.LINE_SEPARATOR.toInt() || type == Character.PARAGRAPH_SEPARATOR.toInt()) return true
+        if (type == Character.SURROGATE.toInt() || type == Character.PRIVATE_USE.toInt()) return true
+        return cp == 0x034F || cp == 0x115F || cp == 0x1160 || cp == 0x3164 || cp == 0xFFA0
+    }
+
     /**
-     * Returns true if [raw] contains ANY prohibited invisible, format (`Cf`), control (`Cc` other
-     * than tab/LF/CR), bidirectional, soft-hyphen, Hangul filler, exotic whitespace, or unpaired
-     * surrogate character. Used on raw incoming notification text strictly BEFORE sanitization so
-     * stripped characters can never turn a malformed wake phrase into a valid command.
+     * Returns true if [raw] contains ANY prohibited invisible, format (`Cf`, including supplementary
+     * Tag chars U+E0001..U+E007F), control (`Cc` other than tab/LF/CR), bidirectional, soft-hyphen,
+     * Hangul filler, exotic whitespace, or unpaired surrogate character. Used on raw incoming notification
+     * text strictly BEFORE sanitization so stripped characters can never turn a malformed wake phrase
+     * into a valid command.
      */
     fun containsProhibitedRawChars(raw: String?): Boolean {
         if (raw == null) return true
@@ -97,25 +108,47 @@ object InputSanitizer {
             val ch = raw[i]
             if (Character.isHighSurrogate(ch)) {
                 if (i + 1 >= raw.length || !Character.isLowSurrogate(raw[i + 1])) return true
+                val cp = Character.codePointAt(raw, i)
+                if (isProhibitedCodePoint(cp)) return true
                 i += 2
                 continue
             }
             if (Character.isLowSurrogate(ch)) return true
-
-            val type = Character.getType(ch)
-            if (type == Character.FORMAT.toInt()) return true
-            if (type == Character.CONTROL.toInt() && ch != '\t' && ch != '\n' && ch != '\r') return true
-            if (type == Character.SPACE_SEPARATOR.toInt() && ch != ' ' && ch != '\u00A0') return true
-            if (type == Character.LINE_SEPARATOR.toInt() || type == Character.PARAGRAPH_SEPARATOR.toInt()) return true
-            if (ch == '\u034F' || ch == '\u115F' || ch == '\u1160' || ch == '\u3164' || ch == '\uFFA0') return true
+            if (isProhibitedCodePoint(ch.code)) return true
             i += 1
         }
         return false
     }
 
     fun sanitize(raw: String, maxLength: Int = MAX_COMMAND_LENGTH): String {
-        val cleaned = raw
-            .replace('\u00A0', ' ')
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            val cp = if (Character.isHighSurrogate(ch) && i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                Character.codePointAt(raw, i)
+            } else {
+                ch.code
+            }
+            val charCount = Character.charCount(cp)
+            val type = Character.getType(cp)
+            val strip = type == Character.FORMAT.toInt() ||
+                (type == Character.CONTROL.toInt() && cp != '\t'.code && cp != '\n'.code && cp != '\r'.code) ||
+                type == Character.SURROGATE.toInt() ||
+                type == Character.PRIVATE_USE.toInt() ||
+                cp == 0x034F || cp == 0x115F || cp == 0x1160 || cp == 0x3164 || cp == 0xFFA0
+            if (!strip) {
+                if (cp == 0x00A0 || type == Character.SPACE_SEPARATOR.toInt() ||
+                    type == Character.LINE_SEPARATOR.toInt() || type == Character.PARAGRAPH_SEPARATOR.toInt()
+                ) {
+                    sb.append(' ')
+                } else {
+                    sb.appendCodePoint(cp)
+                }
+            }
+            i += charCount
+        }
+        val cleaned = sb.toString()
             .replace(invisibleCharsRegex, "")
             .replace(whitespaceRegex, " ")
             .trim()

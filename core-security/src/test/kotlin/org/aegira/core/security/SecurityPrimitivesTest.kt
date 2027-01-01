@@ -131,4 +131,17 @@ class SecurityPrimitivesTest {
         assertTrue(limiter.allowCommand("evt2", nowMs = 3_000L))
         assertFalse(limiter.allowCommand("evt3", nowMs = 4_000L))
     }
+
+    @Test
+    fun supplementaryCfTagCharactersAreRejectedRawAndStrippedInSanitizer() {
+        val tagSpoof = "Hey AEGIRA message Dad: hi\uDB40\uDC20\uDB40\uDC68"
+        assertTrue(InputSanitizer.containsProhibitedRawChars(tagSpoof))
+        assertNull(WakePhraseMatcher.extractCommandIfInvoked(tagSpoof))
+        assertEquals("Hey AEGIRA message Dad: hi", InputSanitizer.sanitize(tagSpoof))
+
+        // Normal BMP/supplementary emojis like flashlight stay allowed
+        val emojiCmd = "Hey AEGIRA turn on 🔦"
+        assertFalse(InputSanitizer.containsProhibitedRawChars(emojiCmd))
+        assertEquals("turn on 🔦", WakePhraseMatcher.extractCommandIfInvoked(emojiCmd))
+    }
 }

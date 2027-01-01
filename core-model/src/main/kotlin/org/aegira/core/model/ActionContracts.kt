@@ -158,39 +158,63 @@ sealed class MessagingIntentParseResult {
  * and single-action boundary (no unrequested messaging or injected side effects).
  */
 object MessagingCommandParser {
+    const val MAX_MESSAGE_BODY_LENGTH = 240
+
     private val selfMessagePrefixRegex = Regex(
-        "^(?:message|msg|text|sms|reply(?:\\s+to)?|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s+(?:me|myself)(?:\\s+(?:saying|that)\\s+|\\s*[:,-]\\s*|\\s+)?(.*)$",
+        "^(?:message|msg|text|sms|reply(?:\\s+to)?|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s+(?:me|myself)(?:$|\\s+(?:saying|that)\\s+|\\s*[:,]\\s*|\\s+-\\s+|\\s+)(.*)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val explicitNamedSendPrefixRegex = Regex(
+        "^send\\s+(?:(?:the|a)\\s+)?message\\s+(?:to\\s+(?!(?:me|myself)(?:$|\\s|[:,]|\\s+-))|\"[^\"]+\")",
+        RegexOption.IGNORE_CASE
+    )
+    private val explicitNamedSendColonRegex = Regex(
+        "^send\\s+(?:(?:the|a)\\s+)?message\\s+[^:]{1,60}:\\s",
         RegexOption.IGNORE_CASE
     )
     private val sendToMeRegex = Regex(
-        "^send\\s+(?:(?:the|a)\\s+message\\s+)?(.+?)\\s+to\\s+(?:me|myself)\\b\\s*$",
+        "^send\\s+(?:(?:the|a)\\s+message\\s+)?(.+?)\\s+to\\s+(?:me|myself)(?:$|(?=[\\s.,!?])).*$",
         RegexOption.IGNORE_CASE
     )
     private val messageVerbPrefixRegex = Regex(
-        "^(?:message|msg|text|sms|send(?:\\s+a)?\\s+message(?:\\s+to)?)\\s*(.*)$",
+        "^(?:message|msg|text|sms|send(?:\\s+a)?\\s+message(?:\\s+to)?)(?:\\s+(.*)|$)$",
         RegexOption.IGNORE_CASE
     )
-    private val namedMessageTailRegex = Regex(
-        "^(?:my\\s+)?([a-z0-9][a-z0-9._'-]{0,29})(?:(?:\\s+(?:saying|that)\\s+|\\s*[:,-]\\s*|\\s+)(.*))?$",
+    private val quotedRecipientRegex = Regex(
+        "^\"([^\"]+)\"(?:\\s*[:,]\\s*|\\s+-\\s+|\\s+(?:saying\\s+)?|\\s*)$",
         RegexOption.IGNORE_CASE
     )
+    private val quotedRecipientWithBodyRegex = Regex(
+        "^\"([^\"]+)\"(?:(\\s*[:,]\\s*|\\s+-\\s+|\\s+)(.*))?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val unquotedSingleTokenTailRegex = Regex(
+        "^(?:my\\s+)?([a-z0-9](?:[a-z0-9._'-]{0,28}[a-z0-9])?)(?:(\\s*[:,]\\s*|\\s+-\\s+|\\s+)(.*))?$",
+        RegexOption.IGNORE_CASE
+    )
+    private val explicitDelimiterRegex = Regex("(?:\\s*[:,]\\s*|\\s+-\\s+)")
     private val statusOrLocationWordRegex = Regex(
         "^(?:your\\s+|live\\s+|current\\s+|phone\\s+|device\\s+)?(?:location|gps|status|battery(?:\\s+level)?|coordinates|where\\s+(?:are\\s+you|u\\s+at))$",
         RegexOption.IGNORE_CASE
     )
     private val ambiguousPronounSet = setOf(
         "someone", "anybody", "anyone", "everybody", "everyone", "them", "him", "her", "they",
-        "friend", "contact", "person", "people", "somebody", "requester", "self"
+        "friend", "contact", "person", "people", "somebody", "requester", "self", "me", "myself", "you", "us"
     )
     private val ambiguousConnectorPrefix = Regex("^(?:or|and)\\b", RegexOption.IGNORE_CASE)
+    private val internalConnectorRegex = Regex("\\b(?:or|and)\\b", RegexOption.IGNORE_CASE)
+    private val multiSpaceRegex = Regex("\\s+")
 
     fun isSelfRelativeMessageCommand(command: String): Boolean {
-        val parsed = parse(command)
+        val parsed = parse(command, trustedContactNames = null)
         return parsed is MessagingIntentParseResult.Valid &&
             parsed.intent.recipientType == MessageRecipientType.SELF_REQUESTER
     }
 
-    fun parse(sanitizedCommand: String): MessagingIntentParseResult {
+    fun parse(
+        sanitizedCommand: String,
+        trustedContactNames: List<String>? = null
+    ): MessagingIntentParseResult {
         val trimmed = sanitizedCommand.trim()
         if (trimmed.isEmpty()) return MessagingIntentParseResult.NotMessaging
 
@@ -202,53 +226,40 @@ object MessagingCommandParser {
                 .trim()
             if (ambiguousConnectorPrefix.containsMatchIn(rawBody)) {
                 return MessagingIntentParseResult.Invalid(
-                    AegiraErrors.hallucinationAbort("Recipient after 'me' is ambiguous; refusing to guess.")
+                    AegiraErrors.safetyBlocked("Recipient after 'me' is ambiguous; refusing to guess.")
                 )
             }
             if (statusOrLocationWordRegex.matches(rawBody)) {
                 return MessagingIntentParseResult.NotMessaging
             }
-            if (rawBody.isEmpty()) {
-                return MessagingIntentParseResult.Invalid(
-                    AegiraErrors.hallucinationAbort("Message text was missing after recipient 'me'.")
-                )
-            }
-            if (rawBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
-                return MessagingIntentParseResult.Invalid(
-                    AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
-                )
-            }
-            return MessagingIntentParseResult.Valid(
-                AuthorizedMessagingIntent(
-                    recipientType = MessageRecipientType.SELF_REQUESTER,
-                    targetQuery = "SELF",
-                    messageBody = rawBody
-                )
+            return validateBodyAndBuildIntent(
+                recipientType = MessageRecipientType.SELF_REQUESTER,
+                targetQuery = "SELF",
+                rawBody = rawBody,
+                missingBodyMessage = "Message text was missing after recipient 'me'."
             )
         }
 
-        val toMeMatch = sendToMeRegex.matchEntire(trimmed)
+        val toMeMatch = if (!explicitNamedSendPrefixRegex.containsMatchIn(trimmed) &&
+            !explicitNamedSendColonRegex.containsMatchIn(trimmed)
+        ) {
+            sendToMeRegex.matchEntire(trimmed)
+        } else null
         if (toMeMatch != null) {
             val rawBody = toMeMatch.groupValues[1].trim()
             if (statusOrLocationWordRegex.matches(rawBody)) {
                 return MessagingIntentParseResult.NotMessaging
             }
-            if (rawBody.isEmpty() || rawBody.matches(Regex("^(?:(?:a|the)\\s+)?message$", RegexOption.IGNORE_CASE))) {
+            if (rawBody.matches(Regex("^(?:(?:a|the)\\s+)?message$", RegexOption.IGNORE_CASE))) {
                 return MessagingIntentParseResult.Invalid(
-                    AegiraErrors.hallucinationAbort("Message text was missing.")
+                    AegiraErrors.safetyBlocked("Message text was missing.")
                 )
             }
-            if (rawBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
-                return MessagingIntentParseResult.Invalid(
-                    AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
-                )
-            }
-            return MessagingIntentParseResult.Valid(
-                AuthorizedMessagingIntent(
-                    recipientType = MessageRecipientType.SELF_REQUESTER,
-                    targetQuery = "SELF",
-                    messageBody = rawBody
-                )
+            return validateBodyAndBuildIntent(
+                recipientType = MessageRecipientType.SELF_REQUESTER,
+                targetQuery = "SELF",
+                rawBody = rawBody,
+                missingBodyMessage = "Message text was missing."
             )
         }
 
@@ -256,27 +267,21 @@ object MessagingCommandParser {
         val afterVerb = msgMatch.groupValues[1].trim()
         if (afterVerb.isEmpty()) {
             return MessagingIntentParseResult.Invalid(
-                AegiraErrors.hallucinationAbort("Message recipient and content were missing.")
+                AegiraErrors.safetyBlocked("Message recipient and content were missing.")
             )
         }
-        val namedMatch = namedMessageTailRegex.matchEntire(afterVerb)
-            ?: return MessagingIntentParseResult.Invalid(
-                AegiraErrors.hallucinationAbort("Message recipient was ambiguous or unsupported.")
-            )
-        val rawRecipient = namedMatch.groupValues[1].trim()
-        val rawBody = namedMatch.groupValues.getOrNull(2)?.trim().orEmpty()
-            .removePrefix(":")
-            .removePrefix("-")
-            .trim()
-        val lowerRecipient = rawRecipient.lowercase()
-        if (lowerRecipient in ambiguousPronounSet || ambiguousConnectorPrefix.containsMatchIn(rawBody)) {
-            return MessagingIntentParseResult.Invalid(
-                AegiraErrors.hallucinationAbort("Recipient \"$rawRecipient\" is ambiguous; refusing to guess.")
-            )
-        }
+        return parseNamedRecipientCommand(afterVerb, trustedContactNames)
+    }
+
+    private fun validateBodyAndBuildIntent(
+        recipientType: MessageRecipientType,
+        targetQuery: String,
+        rawBody: String,
+        missingBodyMessage: String
+    ): MessagingIntentParseResult {
         if (rawBody.isEmpty()) {
             return MessagingIntentParseResult.Invalid(
-                AegiraErrors.hallucinationAbort("Message text was missing for \"$rawRecipient\".")
+                AegiraErrors.safetyBlocked(missingBodyMessage)
             )
         }
         if (rawBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
@@ -284,19 +289,323 @@ object MessagingCommandParser {
                 AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
             )
         }
+        if (rawBody.length > MAX_MESSAGE_BODY_LENGTH) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Message body exceeds maximum allowed length ($MAX_MESSAGE_BODY_LENGTH characters).")
+            )
+        }
         return MessagingIntentParseResult.Valid(
             AuthorizedMessagingIntent(
-                recipientType = MessageRecipientType.NAMED_CONTACT,
-                targetQuery = rawRecipient,
+                recipientType = recipientType,
+                targetQuery = targetQuery,
                 messageBody = rawBody
             )
         )
     }
 
+    private fun stripInvisibleAndNormalizeSpaces(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val cp = Character.codePointAt(raw, i)
+            val charCount = Character.charCount(cp)
+            val type = Character.getType(cp)
+            val isHidden = type == Character.FORMAT.toInt() ||
+                type == Character.CONTROL.toInt() ||
+                type == Character.SURROGATE.toInt() ||
+                type == Character.PRIVATE_USE.toInt() ||
+                cp == 0x034F || cp == 0x115F || cp == 0x1160 || cp == 0x3164 || cp == 0xFFA0
+            if (!isHidden) {
+                if (cp == 0x00A0 || cp == '\t'.code || cp == '\n'.code || cp == '\r'.code ||
+                    type == Character.SPACE_SEPARATOR.toInt() ||
+                    type == Character.LINE_SEPARATOR.toInt() ||
+                    type == Character.PARAGRAPH_SEPARATOR.toInt()
+                ) {
+                    sb.append(' ')
+                } else {
+                    sb.appendCodePoint(cp)
+                }
+            }
+            i += charCount
+        }
+        return sb.toString().trim().replace(multiSpaceRegex, " ")
+    }
+
+    fun normalizeForNameMatch(name: String): String =
+        stripInvisibleAndNormalizeSpaces(name).lowercase()
+
+    private fun isReservedOrAmbiguousToken(name: String): Boolean {
+        val lower = normalizeForNameMatch(name)
+        return lower.isEmpty() || lower == "self" || lower == "requester" || lower in ambiguousPronounSet
+    }
+
+    /**
+     * Checks if [contactName] matches a word-boundary prefix of [text], returning the exact
+     * untouched remaining slice after the matched contact tokens (null if no prefix match).
+     * Normalizes invisible/NBSP chars in contact names while preserving word-boundary checks
+     * (`Dad` does not match `Daddy` or `Dad-2`).
+     */
+    private fun matchContactWordBoundaryPrefix(text: String, contactName: String): String? {
+        val contactTokens = stripInvisibleAndNormalizeSpaces(contactName)
+            .split(' ')
+            .filter { it.isNotEmpty() }
+        if (contactTokens.isEmpty()) return null
+        var idx = 0
+        while (idx < text.length && text[idx].isWhitespace()) idx++
+        for (tIdx in contactTokens.indices) {
+            val token = contactTokens[tIdx]
+            if (idx + token.length > text.length) return null
+            if (!text.regionMatches(idx, token, 0, token.length, ignoreCase = true)) return null
+            idx += token.length
+            if (tIdx < contactTokens.lastIndex) {
+                val spaceStart = idx
+                while (idx < text.length && text[idx].isWhitespace()) idx++
+                if (idx == spaceStart) return null
+            }
+        }
+        if (idx < text.length && !text[idx].isWhitespace()) {
+            return null
+        }
+        return text.substring(idx).trim()
+    }
+
+    private fun parseNamedRecipientCommand(
+        afterVerb: String,
+        trustedContactNames: List<String>?
+    ): MessagingIntentParseResult {
+        val strippedMy = if (afterVerb.length > 3 && afterVerb.substring(0, 3).equals("my ", ignoreCase = true)) {
+            afterVerb.substring(3).trimStart()
+        } else null
+
+        // 1. Handle explicit double-quoted multi-word/single-word recipients (`message "Dad 2": hi` or `message "John Smith" hi`)
+        val quoteCandidate = when {
+            afterVerb.startsWith("\"") -> afterVerb
+            strippedMy != null && strippedMy.startsWith("\"") -> strippedMy
+            else -> null
+        }
+        if (quoteCandidate != null) {
+            val qMatch = quotedRecipientWithBodyRegex.matchEntire(quoteCandidate)
+                ?: return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Quoted recipient format was malformed.")
+                )
+            val rawRecipient = qMatch.groupValues[1].trim()
+            val separator = qMatch.groupValues[2]
+            val rawBody = qMatch.groupValues[3].trim()
+            if (rawBody.isNotEmpty() && separator.isEmpty()) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Quoted recipient must be separated from message body.")
+                )
+            }
+            if (isReservedOrAmbiguousToken(rawRecipient) || internalConnectorRegex.containsMatchIn(rawRecipient)) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Recipient \"$rawRecipient\" is ambiguous; refusing to guess.")
+                )
+            }
+            if (ambiguousConnectorPrefix.containsMatchIn(rawBody) && !separator.contains(':') && !separator.contains(',')) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Recipient after \"$rawRecipient\" is ambiguous; refusing to guess.")
+                )
+            }
+            return resolveExactRecipientAndValidateBody(
+                candidateName = rawRecipient,
+                rawBody = rawBody,
+                trustedContactNames = trustedContactNames
+            )
+        }
+
+        // Reject stray quotes in unquoted path to prevent smuggling ambiguous delimiters
+        if (afterVerb.contains('"')) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Malformed quotes in recipient specification.")
+            )
+        }
+
+        // 2. When no trustedContactNames snapshot is supplied (e.g. unit-testing parser standalone),
+        //    enforce quoted/delimited or strict single-token parsing cleanly.
+        if (trustedContactNames == null) {
+            val delimMatch = explicitDelimiterRegex.find(afterVerb)
+            if (delimMatch != null) {
+                val rawLeft = afterVerb.substring(0, delimMatch.range.first).trim()
+                val left = if (rawLeft.length > 3 && rawLeft.substring(0, 3).equals("my ", ignoreCase = true)) {
+                    rawLeft.substring(3).trimStart()
+                } else rawLeft
+                val delimText = delimMatch.value
+                val right = afterVerb.substring(delimMatch.range.last + 1).trim()
+                if (left.isNotEmpty() && !left.contains(':') && !isReservedOrAmbiguousToken(left) &&
+                    !internalConnectorRegex.containsMatchIn(left) &&
+                    (delimText.contains(':') || delimText.contains(',') || !ambiguousConnectorPrefix.containsMatchIn(right))
+                ) {
+                    return validateBodyAndBuildIntent(
+                        recipientType = MessageRecipientType.NAMED_CONTACT,
+                        targetQuery = left,
+                        rawBody = right,
+                        missingBodyMessage = "Message text was missing for \"$left\"."
+                    )
+                }
+            }
+            val namedMatch = unquotedSingleTokenTailRegex.matchEntire(afterVerb)
+                ?: return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Message recipient was ambiguous or unsupported.")
+                )
+            val rawRecipient = namedMatch.groupValues[1].trim()
+            val separator = namedMatch.groupValues[2]
+            val rawBody = namedMatch.groupValues[3].trim()
+            if (isReservedOrAmbiguousToken(rawRecipient) ||
+                (!separator.contains(':') && !separator.contains(',') && ambiguousConnectorPrefix.containsMatchIn(rawBody))
+            ) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Recipient \"$rawRecipient\" is ambiguous; refusing to guess.")
+                )
+            }
+            return validateBodyAndBuildIntent(
+                recipientType = MessageRecipientType.NAMED_CONTACT,
+                targetQuery = rawRecipient,
+                rawBody = rawBody,
+                missingBodyMessage = "Message text was missing for \"$rawRecipient\"."
+            )
+        }
+
+        // 3. Trusted contact snapshot available: resolve ONLY via exact delimited match OR unambiguous prefix match.
+        val candidateForms = listOfNotNull(afterVerb, strippedMy).distinct()
+        val normalizedContacts = trustedContactNames
+            .map { stripInvisibleAndNormalizeSpaces(it) to normalizeForNameMatch(it) }
+            .filter { it.second.isNotEmpty() }
+
+        // 3a. Collect ALL explicit punctuation delimiter (`:` / `,` / spaced ` - `) exact matches
+        //     so shadowed names (`Dad` vs `Dad - Home`) fail closed as ambiguous!
+        data class DelimHit(val canonicalName: String, val delimiter: String, val body: String)
+        val delimHits = mutableListOf<DelimHit>()
+        for (form in candidateForms) {
+            for (m in explicitDelimiterRegex.findAll(form)) {
+                val left = form.substring(0, m.range.first).trim()
+                if (left.isEmpty()) continue
+                val normLeft = normalizeForNameMatch(left)
+                val exactMatches = normalizedContacts.filter { it.second == normLeft }
+                if (exactMatches.isNotEmpty()) {
+                    if (isReservedOrAmbiguousToken(left)) {
+                        return MessagingIntentParseResult.Invalid(
+                            AegiraErrors.safetyBlocked("Recipient \"$left\" is ambiguous; refusing to guess.")
+                        )
+                    }
+                    if (exactMatches.size > 1) {
+                        return MessagingIntentParseResult.Invalid(
+                            AegiraErrors.safetyBlocked("Multiple trusted contacts named \"$left\"; refusing ambiguous recipient.")
+                        )
+                    }
+                    val canonicalName = exactMatches.single().first
+                    val body = form.substring(m.range.last + 1).trim()
+                    delimHits += DelimHit(canonicalName, m.value, body)
+                }
+            }
+        }
+        val distinctDelimContacts = delimHits.map { normalizeForNameMatch(it.canonicalName) }.distinct()
+        if (distinctDelimContacts.size > 1) {
+            val names = delimHits.map { it.canonicalName }.distinct().joinToString(", ")
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Ambiguous delimited recipient in command (matches: $names). Quote recipient name.")
+            )
+        }
+        if (delimHits.size == 1 || (distinctDelimContacts.size == 1 && delimHits.isNotEmpty())) {
+            val hit = delimHits.first()
+            if (!hit.delimiter.contains(':') && !hit.delimiter.contains(',') &&
+                ambiguousConnectorPrefix.containsMatchIn(hit.body)
+            ) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Recipient after \"${hit.canonicalName}\" is ambiguous; refusing to guess.")
+                )
+            }
+            return validateBodyAndBuildIntent(
+                recipientType = MessageRecipientType.NAMED_CONTACT,
+                targetQuery = hit.canonicalName,
+                rawBody = hit.body,
+                missingBodyMessage = "Message text was missing for \"${hit.canonicalName}\"."
+            )
+        }
+
+        // 3b. No unambiguous delimiter matched an enabled contact: scan ALL word-boundary prefix matches across candidate forms.
+        // Every overlapping contact prefix or duplicate exact display name increases totalMatches and fails closed!
+        val firstToken = (strippedMy ?: afterVerb).split(multiSpaceRegex, limit = 2).firstOrNull().orEmpty()
+        if (isReservedOrAmbiguousToken(firstToken)) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Recipient \"$firstToken\" is ambiguous; refusing to guess.")
+            )
+        }
+
+        data class PrefixHit(val canonicalName: String, val remainingBody: String)
+        val prefixHits = mutableListOf<PrefixHit>()
+        for (form in candidateForms) {
+            for ((canonical, _) in normalizedContacts) {
+                val remainder = matchContactWordBoundaryPrefix(form, canonical)
+                if (remainder != null) {
+                    prefixHits += PrefixHit(canonical, remainder)
+                }
+            }
+        }
+
+        if (prefixHits.isEmpty()) {
+            val missingRecipient = firstToken.ifEmpty { afterVerb }
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Recipient \"$missingRecipient\" is not an enabled trusted contact.")
+            )
+        }
+        if (prefixHits.size > 1) {
+            val hitNames = prefixHits.map { it.canonicalName }.distinct().joinToString(", ")
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Ambiguous recipient in command (matches: $hitNames). Quote multi-word names or add ':' before message.")
+            )
+        }
+
+        val hit = prefixHits.single()
+        if (ambiguousConnectorPrefix.containsMatchIn(hit.remainingBody)) {
+            return MessagingIntentParseResult.Invalid(
+                AegiraErrors.safetyBlocked("Recipient after \"${hit.canonicalName}\" is ambiguous; refusing to guess.")
+            )
+        }
+        return validateBodyAndBuildIntent(
+            recipientType = MessageRecipientType.NAMED_CONTACT,
+            targetQuery = hit.canonicalName,
+            rawBody = hit.remainingBody,
+            missingBodyMessage = "Message text was missing for \"${hit.canonicalName}\"."
+        )
+    }
+
+    private fun resolveExactRecipientAndValidateBody(
+        candidateName: String,
+        rawBody: String,
+        trustedContactNames: List<String>?
+    ): MessagingIntentParseResult {
+        val canonical = if (trustedContactNames != null) {
+            val normTarget = normalizeForNameMatch(candidateName)
+            val exactMatches = trustedContactNames
+                .map { stripInvisibleAndNormalizeSpaces(it) }
+                .filter { normalizeForNameMatch(it) == normTarget }
+            if (exactMatches.isEmpty()) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Recipient \"$candidateName\" is not an enabled trusted contact.")
+                )
+            }
+            if (exactMatches.size > 1) {
+                return MessagingIntentParseResult.Invalid(
+                    AegiraErrors.safetyBlocked("Multiple trusted contacts named \"$candidateName\"; refusing ambiguous recipient.")
+                )
+            }
+            exactMatches.single()
+        } else {
+            stripInvisibleAndNormalizeSpaces(candidateName)
+        }
+        return validateBodyAndBuildIntent(
+            recipientType = MessageRecipientType.NAMED_CONTACT,
+            targetQuery = canonical,
+            rawBody = rawBody,
+            missingBodyMessage = "Message text was missing for \"$canonical\"."
+        )
+    }
+
     fun validatePlanAgainstCommand(
         sanitizedCommand: String,
-        steps: List<ActionStep>
-    ): AegiraError? = validatePlanSteps(steps, parse(sanitizedCommand))
+        steps: List<ActionStep>,
+        trustedContactNames: List<String>? = null
+    ): AegiraError? = validatePlanSteps(steps, parse(sanitizedCommand, trustedContactNames))
 
     fun validatePlanSteps(
         steps: List<ActionStep>,
@@ -331,7 +640,9 @@ object MessagingCommandParser {
                         }
                     }
                     MessageRecipientType.NAMED_CONTACT -> {
-                        if (actualTarget.isEmpty() || !actualTarget.equals(expected.targetQuery.trim(), ignoreCase = true)) {
+                        if (actualTarget.isEmpty() ||
+                            normalizeForNameMatch(actualTarget) != normalizeForNameMatch(expected.targetQuery)
+                        ) {
                             return AegiraErrors.safetyBlocked("AI substituted message recipient \"$actualTarget\" for \"${expected.targetQuery}\".")
                         }
                     }
@@ -340,6 +651,9 @@ object MessagingCommandParser {
                 val expectedBody = expected.messageBody.trim()
                 if (actualBody.isEmpty()) {
                     return AegiraErrors.safetyBlocked("SEND_MESSAGE requires a non-empty messageBody.")
+                }
+                if (actualBody.length > MAX_MESSAGE_BODY_LENGTH) {
+                    return AegiraErrors.safetyBlocked("Message body exceeds maximum allowed length ($MAX_MESSAGE_BODY_LENGTH characters).")
                 }
                 if (actualBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
                     return AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
@@ -551,11 +865,14 @@ object PermissionPolicy {
 
             ActionType.SEND_MESSAGE -> {
                 val rType = step.recipientType
+                val trimmedBody = step.messageBody?.trim().orEmpty()
                 if (rType == null) {
                     AegiraErrors.safetyBlocked("SEND_MESSAGE requires an explicit recipientType.")
-                } else if (step.messageBody.isNullOrBlank()) {
+                } else if (trimmedBody.isEmpty()) {
                     AegiraErrors.safetyBlocked("SEND_MESSAGE requires a non-empty messageBody.")
-                } else if (step.messageBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
+                } else if (trimmedBody.length > MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH) {
+                    AegiraErrors.safetyBlocked("Message body exceeds maximum allowed length (${MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH} characters).")
+                } else if (trimmedBody.contains("[PIN_REDACTED]", ignoreCase = true)) {
                     AegiraErrors.safetyBlocked("Redacted credential placeholders cannot be sent externally.")
                 } else if (rType == MessageRecipientType.SELF_REQUESTER &&
                     step.targetQuery != null &&

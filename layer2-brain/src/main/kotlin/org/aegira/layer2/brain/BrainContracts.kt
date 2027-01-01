@@ -115,7 +115,10 @@ object PlanJsonParser {
         envelope: CommandEnvelope,
         source: PlannerSource
     ): Result<ActionPlan> {
-        val messagingIntent = MessagingCommandParser.parse(envelope.sanitizedCommand)
+        val messagingIntent = MessagingCommandParser.parse(
+            sanitizedCommand = envelope.sanitizedCommand,
+            trustedContactNames = envelope.trustedContactNames
+        )
         if (messagingIntent is MessagingIntentParseResult.Invalid) {
             return Result.failure(PlanValidationException(messagingIntent.error))
         }
@@ -186,7 +189,12 @@ object PlanJsonParser {
 
             val cleanQuery = s.targetQuery?.trim()
                 ?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
-                ?.let { InputSanitizer.sanitize(it, maxLength = 60) }
+                ?.let {
+                    InputSanitizer.sanitize(
+                        it,
+                        maxLength = if (actionType == ActionType.SEND_MESSAGE) 120 else 60
+                    )
+                }
                 ?.takeIf { it.isNotEmpty() }
             if (cleanQuery != null && RedLinePolicy.findBlockedPhraseInCommand(cleanQuery) != null) {
                 return Result.failure(
@@ -220,12 +228,16 @@ object PlanJsonParser {
                         )
                     )
                 }
+                val allowLiteralNull = (messagingIntent as? MessagingIntentParseResult.Valid)
+                    ?.intent?.messageBody?.trim()?.equals("null", ignoreCase = true) == true
                 val trimmedBody = s.messageBody?.trim()
-                    ?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                    ?.takeIf { it.isNotEmpty() && (allowLiteralNull || !it.equals("null", true)) }
                     ?: return Result.failure(PlanValidationException(AegiraErrors.modelParseFailed()))
-                if (trimmedBody.length > 240 || InputSanitizer.containsProhibitedRawChars(trimmedBody)) {
+                if (trimmedBody.length > MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH ||
+                    InputSanitizer.containsProhibitedRawChars(trimmedBody)
+                ) {
                     return Result.failure(
-                        PlanValidationException(AegiraErrors.safetyBlocked("AI proposed malformed message text."))
+                        PlanValidationException(AegiraErrors.safetyBlocked("AI proposed malformed or oversized message text."))
                     )
                 }
                 if (RedLinePolicy.findBlockedPhraseInCommand(trimmedBody) != null ||
@@ -264,6 +276,14 @@ object PlanJsonParser {
                 normalizedTargetQuery = cleanQuery
             }
 
+            val cleanHint = s.verificationHint?.let { InputSanitizer.sanitize(it, maxLength = 80) }
+                ?.takeIf { it.isNotEmpty() }
+            if (cleanHint != null && RedLinePolicy.findBlockedPhraseInCommand(cleanHint) != null) {
+                return Result.failure(
+                    PlanValidationException(AegiraErrors.safetyBlocked("AI proposed blocked verification hint text."))
+                )
+            }
+
             ActionStep(
                 index = idx,
                 type = actionType,
@@ -272,8 +292,7 @@ object PlanJsonParser {
                 anchorRole = role,
                 expectedPackage = cleanPkg,
                 targetQuery = normalizedTargetQuery,
-                verificationHint = s.verificationHint?.let { InputSanitizer.sanitize(it, maxLength = 80) }
-                    ?.takeIf { it.isNotEmpty() },
+                verificationHint = cleanHint,
                 recipientType = parsedRecipientType,
                 messageBody = cleanBody
             )
@@ -294,6 +313,11 @@ object PlanJsonParser {
         }
 
         val cleanSummary = InputSanitizer.sanitize(dto.summary, maxLength = 80).ifEmpty { "Planned action" }
+        if (RedLinePolicy.findBlockedPhraseInCommand(cleanSummary) != null) {
+            return Result.failure(
+                PlanValidationException(AegiraErrors.safetyBlocked("AI proposed blocked plan summary."))
+            )
+        }
         return Result.success(
             ActionPlan(
                 requestId = envelope.requestId,
@@ -466,7 +490,10 @@ class DeterministicMockPlanner : LocalPlannerEngine {
         }
 
         // First check explicit sender-relative or named outbound messaging intent cleanly.
-        val msgParse = MessagingCommandParser.parse(envelope.sanitizedCommand)
+        val msgParse = MessagingCommandParser.parse(
+            sanitizedCommand = envelope.sanitizedCommand,
+            trustedContactNames = envelope.trustedContactNames
+        )
         when (msgParse) {
             is MessagingIntentParseResult.Invalid -> {
                 return Result.failure(PlanValidationException(msgParse.error))
@@ -477,6 +504,13 @@ class DeterministicMockPlanner : LocalPlannerEngine {
                     return Result.failure(
                         PlanValidationException(
                             AegiraErrors.safetyBlocked("Sending messages is not authorized for this contact.")
+                        )
+                    )
+                }
+                if (msgIntent.messageBody.length > MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH) {
+                    return Result.failure(
+                        PlanValidationException(
+                            AegiraErrors.safetyBlocked("Message body exceeds maximum allowed length (${MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH} characters).")
                         )
                     )
                 }
@@ -652,6 +686,13 @@ class DeterministicMockPlanner : LocalPlannerEngine {
         if (wantsLocation) {
             addStep(ActionType.SHARE_LOCATION_TO_REQUESTER, "Collect live location")
         } else if (steps.isEmpty()) {
+            if (Regex("^(?:send|reply)\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawLower)) {
+                return Result.failure(
+                    PlanValidationException(
+                        AegiraErrors.safetyBlocked("Unsupported or ambiguous messaging phrasing; specify an explicit recipient and message.")
+                    )
+                )
+            }
             addStep(ActionType.GET_STATUS_SNAPSHOT, "Collect phone status snapshot")
         }
 

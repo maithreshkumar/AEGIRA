@@ -492,4 +492,124 @@ class PermissionPolicyTest {
         )
         assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("turn on flashlight", listOf(dadStep)))
     }
+
+    @Test
+    fun h05RecipientAmbiguityAndH06LengthLimitsEnforcedInCoreModel() {
+        val overlappingContacts = listOf("Dad", "Dad 2", "John", "John Smith", "Aunt", "Aunt Mary")
+
+        // H05 matrix with overlapping trusted contacts
+        val dadHi = MessagingCommandParser.parse("message Dad hi", overlappingContacts) as MessagingIntentParseResult.Valid
+        assertEquals("Dad", dadHi.intent.targetQuery)
+        assertEquals("hi", dadHi.intent.messageBody)
+
+        assertTrue(MessagingCommandParser.parse("message Dad 2 hi", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Dad 2", overlappingContacts) is MessagingIntentParseResult.Invalid)
+
+        val dadColon = MessagingCommandParser.parse("message Dad: 2 hi", overlappingContacts) as MessagingIntentParseResult.Valid
+        assertEquals("Dad", dadColon.intent.targetQuery)
+        assertEquals("2 hi", dadColon.intent.messageBody)
+
+        val dad2Quoted = MessagingCommandParser.parse("""message "Dad 2": hi""", overlappingContacts) as MessagingIntentParseResult.Valid
+        assertEquals("Dad 2", dad2Quoted.intent.targetQuery)
+        assertEquals("hi", dad2Quoted.intent.messageBody)
+
+        assertTrue(MessagingCommandParser.parse("message John Smith hi", overlappingContacts) is MessagingIntentParseResult.Invalid)
+
+        val johnSmithQuoted = MessagingCommandParser.parse("""message "John Smith": hi""", overlappingContacts) as MessagingIntentParseResult.Valid
+        assertEquals("John Smith", johnSmithQuoted.intent.targetQuery)
+        assertEquals("hi", johnSmithQuoted.intent.messageBody)
+
+        val auntHi = MessagingCommandParser.parse("message Aunt hi", overlappingContacts) as MessagingIntentParseResult.Valid
+        assertEquals("Aunt", auntHi.intent.targetQuery)
+        assertEquals("hi", auntHi.intent.messageBody)
+        assertTrue(MessagingCommandParser.parse("message Aunt Mary hi", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("""message "Aunt Mary": hi""", overlappingContacts) is MessagingIntentParseResult.Valid)
+
+        // Duplicates, unknown, similar non-identical, hyphenated non-matching -> Reject
+        val withDuplicates = listOf("Dad", "dad", "John Smith")
+        assertTrue(MessagingCommandParser.parse("message Dad hi", withDuplicates) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Dad: hi", withDuplicates) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("""message "Dad": hi""", withDuplicates) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Charlie hi", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("""message "Charlie": hi""", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Daddy hi", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Dad-2 hi", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Johnathan hi", overlappingContacts) is MessagingIntentParseResult.Invalid)
+
+        // H06: Shared 240-char limit (no truncation!) across MessagingCommandParser and PermissionPolicy
+        assertEquals(240, MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH)
+        val b1 = "a"
+        val b239 = "b".repeat(239)
+        val b240 = "c".repeat(240)
+        val b241 = "d".repeat(241)
+        val b280 = "e".repeat(280)
+
+        assertTrue(MessagingCommandParser.parse("message me $b1", overlappingContacts) is MessagingIntentParseResult.Valid)
+        assertTrue(MessagingCommandParser.parse("message me $b239", overlappingContacts) is MessagingIntentParseResult.Valid)
+        val parsed240 = MessagingCommandParser.parse("message Dad: $b240", overlappingContacts) as MessagingIntentParseResult.Valid
+        assertEquals(240, parsed240.intent.messageBody.length)
+
+        assertTrue(MessagingCommandParser.parse("message me $b241", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Dad: $b241", overlappingContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message me $b280", overlappingContacts) is MessagingIntentParseResult.Invalid)
+
+        val step241 = ActionStep(
+            index = 0,
+            type = ActionType.SEND_MESSAGE,
+            label = "Too long",
+            targetQuery = "Dad",
+            recipientType = MessageRecipientType.NAMED_CONTACT,
+            messageBody = b241
+        )
+        assertNotNull(
+            PermissionPolicy.validateStep(
+                step = step241,
+                precedingPrimaryAction = null,
+                allowedActions = setOf(ActionType.SEND_MESSAGE, ActionType.ABORT),
+                isDeviceLocked = false
+            )
+        )
+        assertNotNull(MessagingCommandParser.validatePlanAgainstCommand("message Dad: $b240", listOf(step241), overlappingContacts))
+    }
+
+    @Test
+    fun auditRemediationsBlockMePrefixHijackSendToMeAndDelimiterShadowing() {
+        // H-01: Contacts starting with "me"/"myself" are never hijacked to SELF_REQUESTER
+        val meContacts = listOf("Megan", "Melanie", "Mel", "Me-2", "Me", "Dad", "Dad - Home", "Dad\u00A02")
+        val megan = MessagingCommandParser.parse("message Megan: don't come today", meContacts) as MessagingIntentParseResult.Valid
+        assertEquals(MessageRecipientType.NAMED_CONTACT, megan.intent.recipientType)
+        assertEquals("Megan", megan.intent.targetQuery)
+        assertEquals("don't come today", megan.intent.messageBody)
+
+        val mel = MessagingCommandParser.parse("message Mel hi", meContacts) as MessagingIntentParseResult.Valid
+        assertEquals(MessageRecipientType.NAMED_CONTACT, mel.intent.recipientType)
+        assertEquals("Mel", mel.intent.targetQuery)
+        assertEquals("hi", mel.intent.messageBody)
+
+        val me2 = MessagingCommandParser.parse("message Me-2: hi", meContacts) as MessagingIntentParseResult.Valid
+        assertEquals("Me-2", me2.intent.targetQuery)
+
+        // H-02: "send a message to Dad: ... to me" never swallows into sendToMeRegex
+        val sendToDad = MessagingCommandParser.parse("send a message to Dad: please come to me", meContacts) as MessagingIntentParseResult.Valid
+        assertEquals(MessageRecipientType.NAMED_CONTACT, sendToDad.intent.recipientType)
+        assertEquals("Dad", sendToDad.intent.targetQuery)
+        assertEquals("please come to me", sendToDad.intent.messageBody)
+
+        assertTrue(MessagingCommandParser.parse("send a message to someone: talk to me", meContacts) is MessagingIntentParseResult.Invalid)
+        val sendToSelf = MessagingCommandParser.parse("send hi to me", meContacts) as MessagingIntentParseResult.Valid
+        assertEquals(MessageRecipientType.SELF_REQUESTER, sendToSelf.intent.recipientType)
+        assertEquals("hi", sendToSelf.intent.messageBody)
+
+        // M-01 / M-02 / M-03: NBSP contact matching, delimiter shadowing, ambiguous "Me", standalone connectors & "texts"
+        val nbspQuoted = MessagingCommandParser.parse("""message "Dad 2": hi""", listOf("Dad\u00A02")) as MessagingIntentParseResult.Valid
+        assertEquals("Dad 2", nbspQuoted.intent.targetQuery)
+
+        assertTrue(MessagingCommandParser.parse("message Dad - Home: hi", listOf("Dad", "Dad - Home")) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("""message "Dad - Home": hi""", listOf("Dad", "Dad - Home")) is MessagingIntentParseResult.Valid)
+        assertTrue(MessagingCommandParser.parse("message Dad - or Mom hi", listOf("Dad", "Mom")) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("""message "Me": hi""", meContacts) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Mom or Dad: hi", trustedContactNames = null) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("message Dad- hi", trustedContactNames = null) is MessagingIntentParseResult.Invalid)
+        assertTrue(MessagingCommandParser.parse("texts", meContacts) is MessagingIntentParseResult.NotMessaging)
+    }
 }

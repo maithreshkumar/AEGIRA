@@ -408,6 +408,7 @@ object ContactMatcher {
 
         for (entry in contactsWithCodeHashes) {
             val (contact, _) = entry
+            if (!contact.enabled) continue
             val target = contact.phoneOrEmail.trim().lowercase()
             val normalizedTarget = target.replace(Regex("[\\s()-]"), "")
             val targetDigits = normalizedTarget.filter { it.isDigit() }
@@ -682,10 +683,14 @@ class DeterministicResponder(
         phoneNumber: String?,
         messageText: String,
         senderIdentityVerified: Boolean,
+        sourceType: TriggerSourceType = TriggerSourceType.NOTIFICATION_SMS,
         liveAuthCheck: suspend () -> EffectiveAuthorization?
     ): ReplyDispatchResult {
+        if (sourceType == TriggerSourceType.DRY_RUN_TEST) {
+            return ReplyDispatchResult.Withheld("Dry-run test never dispatches external SMS.")
+        }
         val preAuth = liveAuthCheck()
-        if (preAuth == null || !PermissionPolicy.canFallbackToCarrierSms(TriggerSourceType.NOTIFICATION_SMS, preAuth)) {
+        if (preAuth == null || !PermissionPolicy.canFallbackToCarrierSms(sourceType, preAuth)) {
             return ReplyDispatchResult.Withheld("Outbound carrier SMS is not authorized.")
         }
         return dispatchAuthorizedSms(phoneNumber, messageText, senderIdentityVerified, liveAuthCheck)

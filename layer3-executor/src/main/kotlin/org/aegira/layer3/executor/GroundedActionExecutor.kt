@@ -24,12 +24,14 @@ import org.aegira.core.model.DesiredToggleState
 import org.aegira.core.model.EffectiveAuthorization
 import org.aegira.core.model.IconAnchor
 import org.aegira.core.model.MessageRecipientType
+import org.aegira.core.model.MessagingCommandParser
 import org.aegira.core.model.NavOp
 import org.aegira.core.model.NavStepDecision
 import org.aegira.core.model.PermissionPolicy
 import org.aegira.core.model.PhoneStatusSnapshot
 import org.aegira.core.model.TriggerSourceType
 import org.aegira.core.security.AegiraVaultRepository
+import org.aegira.core.security.InputSanitizer
 import org.aegira.core.security.RedLinePolicy
 import org.aegira.layer1.gate.PresenceMonitor
 import org.aegira.layer1.gate.StatusSnapshotCollector
@@ -538,6 +540,17 @@ class GroundedActionExecutor(
                     ?: return AegiraErrors.safetyBlocked("SEND_MESSAGE requires recipientType.")
                 val body = step.messageBody?.trim()?.takeIf { it.isNotEmpty() }
                     ?: return AegiraErrors.safetyBlocked("SEND_MESSAGE requires a non-empty messageBody.")
+                if (body.length > MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH) {
+                    return AegiraErrors.safetyBlocked(
+                        "Message body exceeds maximum allowed length (${MessagingCommandParser.MAX_MESSAGE_BODY_LENGTH} characters)."
+                    )
+                }
+                if (InputSanitizer.containsProhibitedRawChars(body) ||
+                    RedLinePolicy.findBlockedPhraseInCommand(body) != null ||
+                    body.contains("[PIN_REDACTED]", ignoreCase = true)
+                ) {
+                    return AegiraErrors.safetyBlocked("Message body contains unsafe or blocked content.")
+                }
                 if (recipientType == MessageRecipientType.SELF_REQUESTER &&
                     step.targetQuery != null &&
                     !step.targetQuery.equals("SELF", ignoreCase = true)
